@@ -1,9 +1,7 @@
 //! 相机相关数据：主相机标记与跟随偏移、当前相机模式、自瞄订阅开关。
-//!
 //! 注意区分组件与资源：
 //! - `MainCamera` 是**组件**（挂在相机实体上）；
 //! - `CameraMode` / `SubscribeAutoAim` 是**资源**（`Resource`，全局唯一）。
-//!
 //! 协作者：`systems/camera.rs` 读 `CameraMode` 决定跟随方式；`main.rs` 也用它做系统
 //! 运行条件（如自由相机模式下不跑车辆操控）。
 
@@ -31,7 +29,6 @@ impl Default for CameraMode {
 }
 
 /// 自瞄订阅开关（全局资源）。
-///
 /// 用 `AtomicBool` 而非普通 `bool`：talos/ROS2 的独立线程也会读取它，原子类型保证
 /// 跨线程读写不产生数据竞争；`Deref`/`DerefMut` 让 `flag.load/store` 可直接调用。
 #[derive(Resource, Deref, DerefMut)]

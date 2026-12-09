@@ -1,5 +1,4 @@
 //! 调试/展示系统：左下角帮助文本（HUD）、装甲贴纸切换、F2 截图。
-//!
 //! `update_help_text` 把控制器状态、命中统计、自瞄开关拼成一段文本贴到屏幕上，
 //! 是本仿真器运行时唯一的"仪表盘"。
 
@@ -11,6 +10,13 @@ use crate::components::{SlapperInfantry, SubscribeAutoAim};
 use crate::robomaster::prelude::{Armor, ArmorStickerSelection};
 use crate::statistic::ProjectileStatistics;
 use crate::systems::ControllerState;
+
+/// 标记 HUD 帮助文本实体。
+/// 【修改】`update_help_text` 原来用 `Query<&mut Text>` 抓**场景里所有文本**逐个覆写，
+/// 既会误伤别的 UI 文本，又让每个文本每帧都打上"已变更"标记而重新排版。
+/// 加这个标记组件后只刷新 HUD 自己那一个。
+#[derive(Component)]
+pub struct HelpText;
 
 /// 把各项状态拼成 HUD 文本。
 fn create_help_text(
@@ -46,6 +52,7 @@ fn create_help_text(
 /// 生成左下角的空文本实体（Startup 调用一次；内容由 update_help_text 每帧刷新）。
 pub fn spawn_text(commands: &mut Commands) {
     commands.spawn((
+        HelpText, // 见 `HelpText` 的说明：让刷新系统只命中这一个实体
         Text::new(""),
         Node {
             position_type: PositionType::Absolute, // 绝对定位，脱离布局流
@@ -58,20 +65,24 @@ pub fn spawn_text(commands: &mut Commands) {
 
 /// 每帧刷新 HUD 文本（GameLogic 阶段）。
 pub fn update_help_text(
-    mut text: Query<&mut Text>,       // 所有文本实体（当前只有 spawn_text 创建的 HUD 这一个）
+    // 【修改】加 `With<HelpText>` 过滤：只刷新 HUD 自己那个实体。
+    mut text: Query<&mut Text, With<HelpText>>,
     auto_aim: Res<SubscribeAutoAim>,  // 从 SubscribeAutoAim 系统获取自瞄开关
     stats: Res<ProjectileStatistics>,  // 从 ProjectileStatistics 系统获取命中统计
     controller: Res<ControllerState>,  // 从 ControllerState 系统获取控制器状态
 ) {
-    // 遍历所有文本实体，刷新 HUD 文本
-    for mut text in text.iter_mut() {
-        *text = create_help_text(
-            // `Acquire` 顺序读原子开关，与写入侧（update_auto_aim_subscription 的 `AcqRel` 交换）配对；
-            // talos/ROS2 线程同样以 `Acquire` 读同一开关（见 talos/capture.rs）。
-            auto_aim.load(std::sync::atomic::Ordering::Acquire),
-            &stats, // 从 ProjectileStatistics 系统获取命中统计
-            &controller, // 从 ControllerState 系统获取控制器状态
-        );
+    // 【修改】文本内容先算一次，再用 `set_if_neq` 写入：
+    // 旧写法是 `*text = ...` 无条件覆盖，即使一个字符都没变也会打上"已变更"标记，
+    // 于是每帧都要重算文本布局；`set_if_neq` 只在内容真的变了才写。
+    let next = create_help_text(
+        // `Acquire` 顺序读原子开关，与写入侧（update_auto_aim_subscription 的 `AcqRel` 交换）配对；
+        // talos/ROS2 线程同样以 `Acquire` 读同一开关（见 talos/capture.rs）。
+        auto_aim.load(std::sync::atomic::Ordering::Acquire),
+        &stats, // 从 ProjectileStatistics 系统获取命中统计
+        &controller, // 从 ControllerState 系统获取控制器状态
+    );
+    for mut text in &mut text {
+        text.set_if_neq(next.clone());
     }
 }
 

@@ -1,10 +1,7 @@
 //! 前哨站旋转的纯逻辑（不碰 ECS）：方向、模式与"旋转控制器"。
-//!
 //! 游戏语言：前哨站可以顺时针或逆时针转；调试时还能切"正转 / 停 / 反转"三种模式观察。
-//!
 //! 协作者：update.rs 每帧从 `Time` 取 dt，调用 `RotationController::step` 转动 Transform；
 //! construct.rs 依据阵营决定初始旋转方向。
-//!
 //! 新手阅读顺序：`RotationDirection`（方向与符号）→ `RotationMode`（三档模式）
 //! → `RotationController`（把方向/模式/速度合成一次旋转）。
 

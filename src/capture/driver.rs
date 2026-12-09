@@ -2,7 +2,7 @@
 //!
 //! 一句话：每帧把离屏相机渲染出的纹理"读回" CPU，再分发给 talos/ros2 的订阅者。
 //!
-//! 新手最常卡的三点，先讲清楚（本文件是唯一详解处，别处只引用）：
+//! 三个关键点（本文件是唯一详解处，别处只引用）：
 //! 1. **为什么异步？** `copy_texture_to_buffer` 只是"发起"一条 GPU 命令；GPU→CPU 的
 //!    读回（map）要等 GPU 把这一帧真正画完才完成，是跨帧延迟的。若在渲染线程里同步
 //!    等待，主循环帧率会被拖垮。所以这里发起后不等待，把"读映射内存→转码→回调订阅者"
@@ -17,7 +17,7 @@
 //! RenderGraph 里的 `image_copy_driver`（发起 copy_texture_to_buffer）→ Render 阶段的
 //! `receive_image_from_buffer`（发起异步 map，后台完成读回与分发）。
 
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::RenderAssetUsages;                     // 渲染资产使用情况，用于优化内存分配。
 use bevy::core_pipeline::schedule::camera_driver; // 相机驱动节点，拷贝系统排在其后
 use bevy::ecs::world::DeferredWorld; // "延迟世界"：可安全读取资源、稍后应用变更
 use bevy::render::texture::GpuImage; // 已在 GPU 上的图像资源
@@ -40,6 +40,7 @@ use bevy::{
 use std::collections::VecDeque;
 // Arc=多线程共享所有权（引用计数，克隆只是计数+1）；Mutex=互斥锁，保护共享数据的并发访问。
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// 帧序号：给每帧捕获打上单调递增的编号，用于跨帧校验（防止把 A 帧的图像配到
 /// B 帧的位姿上）。`CaptureFrameId(u64)` 是 Rust 的"新类型"惯用法——用独立类型
@@ -74,7 +75,7 @@ impl CaptureChannels {
     // 由帧类型反查它属于哪个通道。
     const fn for_kind(kind: CapturedFrameKind) -> Self {
         match kind {
-            CapturedFrameKind::Rgb8 => Self::RGB,
+            CapturedFrameKind::Bgr8 => Self::RGB,
             CapturedFrameKind::Depth32F => Self::DEPTH,
             CapturedFrameKind::R32Uint => Self::R32_UINT,
         }
@@ -213,11 +214,14 @@ impl CaptureFrameSubmission {
     }
 }
 
-/// 捕获帧的数据类型：Rgb8=每像素 3 字节彩色、Depth32F=每像素 4 字节 f32 深度、
+/// 捕获帧的数据类型：**Bgr8=每像素 3 字节彩色（字节序 B,G,R）**、Depth32F=每像素 4 字节 f32 深度、
 /// R32Uint=每像素 4 字节无符号整数。
+/// 【颜色链路约定】整条 IPC 的图像统一为 **BGR8**（OpenCV 原生内存格式）：
+/// 本文件把 GPU 纹理直接打包成 BGR（Windows/DX12 的 BGRA 源只需丢掉 alpha，零交换），
+/// 编码器按 BGR 编码，桥端 `imdecode` 得到 BGR Mat 直接写共享内存，Talos 侧无需任何 `cvtColor`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapturedFrameKind {
-    Rgb8,
+    Bgr8,
     Depth32F,
     R32Uint,
 }
@@ -233,12 +237,18 @@ pub struct CaptureConfig {
 
 /// 交给订阅者回调的只读帧视图。`<'a>` 是生命周期标注：`data` 只是借用外部缓冲，
 /// 不拥有、不复制（`CapturedFrame` 存在期间该缓冲不能被改写）。
+/// `pipeline_start` / `capture_ms` 是**性能埋点**：分别记录"本帧发起 GPU 读回的时刻"与
+/// "从发起读回到拿到可用画面缓冲的耗时（毫秒）"，一直带到 TCP 发送线程用于计算整条链路耗时。
 pub struct CapturedFrame<'a> {
     pub frame_id: Option<CaptureFrameId>,
     pub kind: CapturedFrameKind,
     pub width: u32,
     pub height: u32,
     pub data: &'a [u8],
+    /// 本帧发起 GPU 读回的时刻（`Instant`），用于计算 `total_pipeline`。
+    pub pipeline_start: Instant,
+    /// 采集耗时（毫秒）：发起读回 → 画面缓冲就绪。
+    pub capture_ms: f32,
 }
 
 /// 在资产系统（Assets<Image>）里新建一张可作为渲染目标的图像，返回其句柄。
@@ -286,16 +296,13 @@ pub fn create_capture_image_handle(
 // 一个 CaptureBundle 由若干子插件节点组成；用 enum 统一两种类型，才能放进同一个 Vec。
 enum CapturePluginNode {
     Camera(CameraCapturePlugin),
-    ViewCopy(crate::capture::view_copy::ViewTextureCopyPlugin),
 }
 
-/// 捕获插件的"套餐"：把彩色/深度相机捕获插件与 view_copy 插件打包成一个
-/// 可直接 `add_plugins` 的单元。talos/ros2 通过 `CaptureBundle::color(...)` /
-/// `depth_from_camera_order(...)` 一步完成装配。
+/// 捕获插件的"套餐"：把相机捕获插件打包成一个可直接 `add_plugins` 的单元。
+/// talos 通过 `CaptureBundle::color(...)` 一步完成装配。
 pub struct CaptureBundle {
     plugins: Vec<CapturePluginNode>, // 插件节点向量
     color_target: Option<Handle<Image>>, // 彩色渲染目标图像句柄
-    depth_target: Option<Handle<Image>>, // 深度渲染目标图像句柄
 }
 
 impl CaptureBundle {
@@ -309,90 +316,12 @@ impl CaptureBundle {
         Self {
             plugins: vec![CapturePluginNode::Camera(plugin)],
             color_target: Some(color_target),
-            depth_target: None,
         }
-    }
-
-    // 彩色+深度：在彩色基础上再挂一个深度捕获分支。
-    pub fn color_and_depth(
-        app: &mut App,
-        color_config: CaptureConfig,
-        color_snapshots: Vec<Box<dyn GpuCaptureHandler>>,
-        depth_snapshots: Vec<Box<dyn GpuCaptureHandler>>,
-    ) -> Self {
-        Self::color(app, color_config.clone(), color_snapshots).with_depth_from_camera_order(
-            app,
-            CaptureConfig {
-                width: color_config.width,
-                height: color_config.height,
-                texture_format: TextureFormat::Depth32Float, // 深度用 32 位浮点格式
-                frame_kind: CapturedFrameKind::Depth32F,
-            },
-            crate::capture::CAPTURE_CAMERA_ORDER,
-            depth_snapshots,
-        )
-    }
-
-    // 仅深度（按指定相机 order 关联）。
-    pub fn depth_from_camera_order(
-        app: &mut App,
-        config: CaptureConfig,
-        camera_order: isize,
-        snapshots: Vec<Box<dyn GpuCaptureHandler>>,
-    ) -> Self {
-        let mut bundle = Self {
-            plugins: Vec::new(),
-            color_target: None,
-            depth_target: None,
-        };
-        bundle.push_depth_from_camera_order(app, config, camera_order, snapshots);
-        bundle
-    }
-
-    // 在已有 bundle 上追加深度分支（链式构建：`mut self` 消费并返回自身）。
-    pub fn with_depth_from_camera_order(
-        mut self,
-        app: &mut App,
-        config: CaptureConfig,
-        camera_order: isize,
-        snapshots: Vec<Box<dyn GpuCaptureHandler>>,
-    ) -> Self {
-        self.push_depth_from_camera_order(app, config, camera_order, snapshots);
-        self
     }
 
     // 取彩色目标纹理句柄（talos 用它做预览与图像发布）。
     pub fn color_target(&self) -> Option<&Handle<Image>> {
         self.color_target.as_ref()
-    }
-
-    // 取深度目标纹理句柄。
-    pub fn depth_target(&self) -> Option<&Handle<Image>> {
-        self.depth_target.as_ref()
-    }
-
-    fn push_depth_from_camera_order(
-        &mut self,
-        app: &mut App,
-        config: CaptureConfig,
-        camera_order: isize,
-        snapshots: Vec<Box<dyn GpuCaptureHandler>>,
-    ) {
-        // 深度纹理由 view_copy 插件创建（它负责把渲染出的深度 blit 到这张纹理），
-        // 再把该纹理交给相机捕获插件用于读回，两者共用同一句柄。
-        let (view_copy, depth_target) =
-            crate::capture::view_copy::ViewTextureCopyPlugin::new_depth_for_camera_order(
-                app,
-                config.width,
-                config.height,
-                camera_order,
-            );
-        let depth_capture =
-            CameraCapturePlugin::from_existing_handle(config, depth_target.clone(), snapshots);
-
-        self.plugins.push(CapturePluginNode::ViewCopy(view_copy));
-        self.plugins.push(CapturePluginNode::Camera(depth_capture));
-        self.depth_target = Some(depth_target);
     }
 }
 
@@ -407,7 +336,6 @@ impl Plugin for CaptureBundle {
         for plugin in &self.plugins {
             match plugin {
                 CapturePluginNode::Camera(plugin) => plugin.build(app),
-                CapturePluginNode::ViewCopy(plugin) => plugin.build(app),
             }
         }
     }
@@ -433,7 +361,6 @@ struct ImageCopier {
     queue: Mutex<VecDeque<(Buffer, Vec<DynSnapshotSync>, u32, u32, TextureFormat)>>,
     // GPU 侧空闲缓冲池（复用，见文件头第 2 点）。
     free_buffers: Arc<Mutex<Vec<Buffer>>>,
-    /// Pool of frame-sized output buffers, so the per-frame conversion allocates nothing.
     /// 中文：帧大小的输出缓冲池，使每帧的转码零分配（复用同一块内存，避免反复申请）。
     free_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     snapshots: Arc<Vec<ToSyncSnapshot>>, // 订阅者列表
@@ -470,7 +397,6 @@ impl ImageCopier {
     }
 }
 
-/// Byte order of a 4-byte color texel as it sits in the readback buffer.
 /// 中文：4 字节颜色像素在读回缓冲里的字节顺序（Rgba 还是 Bgra）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorOrder {
@@ -478,31 +404,24 @@ enum ColorOrder {
     Bgra, // 蓝绿红α（Windows/DX12 常见）——打包成 RGB 时需把首尾字节对调
 }
 
-/// How mapped readback bytes become the bytes handlers receive.
 /// 中文：映射后的读回字节，如何转换成订阅者最终收到的字节。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameEncoding {
-    /// 4-byte color texels packed down to tight RGB triples.
-    /// 中文：把 4 字节颜色像素压缩成紧凑的 RGB 三元组（丢 alpha、按需翻转字节序）。
-    Rgb8 { source: ColorOrder },
-    /// Rows passed through verbatim, minus the row padding wgpu requires.
+    /// 4 字节颜色像素压缩成紧凑的 **BGR** 三元组（丢 alpha，按需处理字节序以得到 B,G,R）。
+    Bgr8 { source: ColorOrder },
     /// 中文：整行原样透传，仅去掉 wgpu 要求的行对齐填充（深度/整数帧用）。
     Raw,
 }
 
-/// Everything needed to turn one mapped readback into a frame, resolved once per frame instead of
-/// per pixel. Constructing one is also the check that a texture format can produce the requested
-/// frame kind at all, which [`CameraCapturePlugin`] runs at startup.
 /// 中文：把一次读回变成一帧所需的全部信息，每帧只解析一次（而非逐像素判断）。构造成功本身
 /// 也是一种校验——该纹理格式能否产出目标帧类型；`CameraCapturePlugin` 在启动时就跑此校验。
 #[derive(Clone, Copy, Debug)]
 struct FrameLayout {
     encoding: FrameEncoding,
-    /// Meaningful bytes per source row, ignoring copy alignment padding.
     /// 中文：源数据每行有效字节数（不含为对齐而补的填充）。
     row_bytes: usize,
     padded_row_bytes: usize, // 含对齐填充的每行字节数
-    output_row_bytes: usize, // 输出每行字节数（Rgb8 为 width*3）
+    output_row_bytes: usize, // 输出每行字节数（Bgr8 为 width*3）
     height: u32,
 }
 
@@ -519,14 +438,14 @@ impl FrameLayout {
         let padded_row_bytes = RenderDevice::align_copy_bytes_per_row(row_bytes);
 
         let (encoding, output_row_bytes) = match kind {
-            CapturedFrameKind::Rgb8 => {
+            CapturedFrameKind::Bgr8 => {
                 // 由源纹理格式判断字节序；不认识的格式返回 None（不支持该转换）。
                 let source = match format {
                     TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm => ColorOrder::Rgba,
                     TextureFormat::Bgra8UnormSrgb | TextureFormat::Bgra8Unorm => ColorOrder::Bgra,
                     _ => return None,
                 };
-                (FrameEncoding::Rgb8 { source }, width as usize * 3) // 输出 3 字节/像素
+                (FrameEncoding::Bgr8 { source }, width as usize * 3) // 输出 3 字节/像素
             }
             // 深度与 R32Uint 都是每像素 4 字节、原样透传。
             CapturedFrameKind::Depth32F | CapturedFrameKind::R32Uint => {
@@ -547,8 +466,6 @@ impl FrameLayout {
         self.output_row_bytes * self.height as usize // 输出总字节数
     }
 
-    /// Writes straight from the mapped range into `out`, which must be [`Self::output_len`] long.
-    /// The encoding is matched per row, never per pixel.
     /// 中文：从映射区间直接写入 `out`（长度须为 `Self::output_len`）。编码按"行"匹配、
     /// 不逐像素判断，避免每像素的分支开销。
     fn write(&self, mapped: &[u8], out: &mut [u8]) {
@@ -566,20 +483,21 @@ impl FrameLayout {
                     let len = row.len().min(out_row.len());
                     out_row[..len].copy_from_slice(&row[..len]);
                 }
-                FrameEncoding::Rgb8 {
+                FrameEncoding::Bgr8 {
                     source: ColorOrder::Rgba,
                 } => {
-                    // 每 4 字节取前 3 字节（丢弃 alpha）。
-                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
-                        pixel.copy_from_slice(&texel[..3]);
-                    }
-                }
-                FrameEncoding::Rgb8 {
-                    source: ColorOrder::Bgra,
-                } => {
-                    // BGRA→RGB：按 [2],[1],[0] 取，等价于把首尾字节对调（这就是"颜色序翻转"）。
+                    // RGBA→BGR：按 [2],[1],[0] 取，即把首尾字节对调。
                     for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
                         pixel.copy_from_slice(&[texel[2], texel[1], texel[0]]);
+                    }
+                }
+                FrameEncoding::Bgr8 {
+                    source: ColorOrder::Bgra,
+                } => {
+                    // BGRA→BGR：源本身就是 B,G,R,A 顺序，**只需丢掉 alpha，无需交换字节**
+                    //（Windows/DX12 走这条路，比旧版"BGRA→RGB"少一次全图字节遍历）。
+                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
+                        pixel.copy_from_slice(&texel[..3]);
                     }
                 }
             }
@@ -587,7 +505,6 @@ impl FrameLayout {
     }
 }
 
-/// Takes a pooled output buffer, sized without ever re-zeroing a buffer that already fits.
 /// 中文：从池中取一个输出缓冲并保证其长度为 `len`；若已够长只截断、绝不重新清零
 ///（清零是浪费——后面会整块写满）。
 fn acquire_frame_buffer(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
@@ -680,10 +597,12 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
                 if let Some(snapshot_id) = snapshot.frame_id()
                     && snapshot_id != id
                 {
-                    // 帧号错配说明管线契约被破坏（图像与位姿对不上帧），直接崩以暴露问题。
-                    panic!(
-                        "capture snapshot frame mismatch: active={id:?}, snapshot={snapshot_id:?}"
+                    // 帧号错配说明管线契约被破坏（图像与位姿对不上帧）。
+                    // 降级为告警并跳过该快照，不崩溃进程，便于设备异常时继续运行。
+                    warn!(
+                        "捕获管线帧号错配（图像与位姿对不上帧），跳过该快照: active={id:?}, snapshot={snapshot_id:?}"
                     );
+                    continue;
                 }
             }
             if snapshots
@@ -751,7 +670,6 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
 }
 
 /// 主渲染阶段的系统（`Render` 调度，在 `RenderSystems::Render` 之后执行）：发起异步读回。
-///
 /// 关键点（为什么这么写）：`map_async` 只是"登记回调"，真正完成要等 GPU 把这一帧画完。
 /// 因此这里绝不阻塞等待——发一个 oneshot 通道让回调完成时通知，然后把
 /// "等待完成 → 读映射内存 → 转码 → 回调订阅者"整段逻辑丢进异步任务池后台执行（详见文件头）。
@@ -801,11 +719,11 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
         };
 
         // The callback only signals completion; the conversion happens on the async pool, reading
-        // the mapped range in place. That keeps the heavy work off the polling thread without the
-        // full-frame copy an intermediate `Vec` would cost.
         // 中文：回调只负责"通知完成"；真正的转码在异步池里原地读取映射区间完成，既不让重活
         // 占用轮询线程，又省掉了用中间 Vec 做整帧拷贝的开销。
-        // oneshot=单次发送的异步通道：回调完成时 send，后台任务 await 接收结果。
+        // 【性能埋点 1/4】记录"发起 GPU 读回"的时刻。它是整条图像流水线的起点：
+        // `capture` 以此为起点算到"画面缓冲就绪"，`total_pipeline` 以此为起点算到"TCP 发送完成"。
+        let pipeline_start = Instant::now();
         let (s, r) = futures::channel::oneshot::channel();
         buffer.slice(..).map_async(MapMode::Read, move |result| {
             let _ = s.send(result); // 忽略发送失败（接收端可能已丢弃）
@@ -824,9 +742,20 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
         // 丢进异步计算任务池；`.detach()` 表示不等它、让它自行跑完（fire-and-forget）。
         AsyncComputeTaskPool::get()
             .spawn(async move {
-                r.await
-                    .expect("capture buffer map channel dropped")
-                    .expect("Failed to map buffer"); // 等待 GPU 完成并成功映射
+                // 等待 GPU 完成映射；设备丢失或通道丢弃时降级为告警并归还缓冲，避免 panic 崩进程。
+                let map_result = match r.await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!("捕获缓冲映射通道已丢弃（接收端提前退出），跳过本帧");
+                        free_buffers.lock().unwrap().push(buffer);
+                        return;
+                    }
+                };
+                if let Err(e) = map_result {
+                    warn!("捕获缓冲映射失败（GPU 设备可能丢失），跳过本帧: {e:?}");
+                    free_buffers.lock().unwrap().push(buffer);
+                    return;
+                }
 
                 // 依据纹理格式构建布局，并从池里取一个帧缓冲（复用已有内存，零分配）。
                 let layout = FrameLayout::new(frame_kind, texture_format, width, height)
@@ -841,6 +770,10 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                 buffer.unmap(); // 解除映射，之后才能安全复用/回收
                 free_buffers.lock().unwrap().push(buffer); // GPU 缓冲归还池
 
+                // 【性能埋点 2/4】到此"原始画面 buffer 已就绪"：`capture` = 发起读回 → 此刻，
+                // 包含 GPU 画完这一帧 + 映射等待 + BGR 打包的全部时间。
+                let capture_ms = pipeline_start.elapsed().as_secs_f32() * 1000.0;
+
                 // 逐个订阅者回调最终帧数据。
                 for (frame_id, mut snapshot) in snapshots {
                     snapshot.captured(CapturedFrame {
@@ -849,6 +782,8 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                         width,
                         height,
                         data: frame_bytes.as_slice(),
+                        pipeline_start,
+                        capture_ms,
                     });
                 }
 
@@ -860,7 +795,7 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
 
 /// 单个捕获相机插件：把一张源纹理包装成"每帧读回并分发给订阅者"的能力。
 /// talos 用 `expose_config_resource=true` 的新建路径；深度分支用 `from_existing_handle`
-/// 复用 view_copy 插件创建的纹理。
+/// 复用外部已有的纹理句柄。
 pub struct CameraCapturePlugin {
     config: CaptureConfig,
     snapshots: Arc<Vec<ToSyncSnapshot>>,
@@ -895,7 +830,7 @@ impl CameraCapturePlugin {
         )
     }
 
-    // 复用外部已有的纹理句柄（深度分支：纹理由 view_copy 创建）。
+    // 复用外部已有的纹理句柄。
     pub fn from_existing_handle(
         config: CaptureConfig,
         handle: Handle<Image>,
@@ -987,14 +922,14 @@ impl Plugin for CameraCapturePlugin {
 mod tests {
     use super::*;
 
-    // 验证：BGRA 源在打包成 RGB8 时会丢掉行对齐填充和 alpha，并把字节序翻转为 RGB。
+    // 验证：BGRA 源在打包成 **BGR8** 时只丢掉行对齐填充和 alpha，**不做字节交换**。
+    // （Windows/DX12 的纹理本就是 B,G,R,A 顺序，故 BGR 打包是纯粹的"丢 alpha"。）
     #[test]
-    fn rgb8_layout_drops_row_padding_and_alpha() {
-        // 2x2 BGRA, rows padded out to wgpu's copy alignment.
+    fn bgr8_layout_drops_row_padding_and_alpha() {
         // 中文：2×2 的 BGRA 数据，每行按 wgpu 拷贝对齐要求填充到 padded_row_bytes。
         let layout =
-            FrameLayout::new(CapturedFrameKind::Rgb8, TextureFormat::Bgra8UnormSrgb, 2, 2).unwrap();
-        assert_eq!(layout.output_len(), 2 * 2 * 3); // 输出应为 2×2 个 RGB 像素
+            FrameLayout::new(CapturedFrameKind::Bgr8, TextureFormat::Bgra8UnormSrgb, 2, 2).unwrap();
+        assert_eq!(layout.output_len(), 2 * 2 * 3); // 输出应为 2×2 个 BGR 像素
 
         let mut mapped = vec![0u8; layout.padded_row_bytes * 2];
         mapped[..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
@@ -1003,14 +938,14 @@ mod tests {
         let mut out = vec![0u8; layout.output_len()];
         layout.write(&mapped, &mut out);
 
-        assert_eq!(out, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]); // BGR→RGB 已翻转
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]); // B,G,R 原样保留
     }
 
-    // 验证：无法打包成 RGB8 的格式（如 Rgba16Float）在构造布局阶段就被拒绝。
+    // 验证：无法打包成 BGR8 的格式（如 Rgba16Float）在构造布局阶段就被拒绝。
     #[test]
-    fn rgb8_layout_rejects_formats_it_cannot_pack() {
+    fn bgr8_layout_rejects_formats_it_cannot_pack() {
         assert!(
-            FrameLayout::new(CapturedFrameKind::Rgb8, TextureFormat::Rgba16Float, 4, 4).is_none()
+            FrameLayout::new(CapturedFrameKind::Bgr8, TextureFormat::Rgba16Float, 4, 4).is_none()
         );
     }
 
@@ -1061,7 +996,7 @@ mod tests {
         submission.begin(id, CaptureChannels::ALL).unwrap();
         submission.claim(id, CapturedFrameKind::Depth32F).unwrap();
         submission.claim(id, CapturedFrameKind::R32Uint).unwrap();
-        submission.claim(id, CapturedFrameKind::Rgb8).unwrap();
+        submission.claim(id, CapturedFrameKind::Bgr8).unwrap();
 
         assert_eq!(submission.finish(id), Ok(()));
         assert_eq!(submission.active_id(), None);
@@ -1074,9 +1009,9 @@ mod tests {
         let id = CaptureFrameId::new(11);
 
         submission.begin(id, CaptureChannels::ALL).unwrap();
-        submission.claim(id, CapturedFrameKind::Rgb8).unwrap();
+        submission.claim(id, CapturedFrameKind::Bgr8).unwrap();
         assert!(matches!(
-            submission.claim(id, CapturedFrameKind::Rgb8),
+            submission.claim(id, CapturedFrameKind::Bgr8),
             Err(CaptureSubmissionError::DuplicateChannel { .. }) // `..` 忽略其它字段
         ));
         assert!(matches!(
@@ -1095,7 +1030,7 @@ mod tests {
         submission.begin(active, CaptureChannels::ALL).unwrap();
 
         assert!(matches!(
-            submission.claim(wrong, CapturedFrameKind::Rgb8),
+            submission.claim(wrong, CapturedFrameKind::Bgr8),
             Err(CaptureSubmissionError::WrongFrame {
                 active: CaptureFrameId(21),
                 received: CaptureFrameId(22),

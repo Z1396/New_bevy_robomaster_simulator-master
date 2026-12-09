@@ -1,5 +1,4 @@
 //! 装配工厂：把"加载好的 glTF 世界"变成"能开车、能对战的游戏实体"。
-//!
 //! 本模块管两类工作：
 //! 1. `setup`（在 main.rs 的 `Startup` 阶段执行一次）——灯光、主相机、屏幕文字等
 //!    与具体场景无关的一次性初始化；
@@ -7,11 +6,9 @@
 //!    给某个刚就绪的世界找节点、打游戏标签、挂碰撞体与刚体。它们被写成普通的 Bevy
 //!    一次性系统（`In<Entity>` 收输入），既能用 Query/Commands，又能被安排在流程的
 //!    确定位置执行，而不是等某个回调碰巧触发。
-//!
 //! 协作者：上游是 scene.rs（决定调用时机与顺序）；下游是各系统的筛选条件——本文件插入的
 //! `Controlled` / `SlapperInfantry` / `InfantryGimbal` 等标记，正是 systems/ 里
 //! `Query<..., With<...>>` 所依赖的契约。
-//!
 //! 新手阅读顺序：先看 `setup`（最常规的初始化），再看 `setup_vehicle`（标签装配的核心，
 //! 也是理解本项目"glTF 节点命名约定"的地方），其余 `setup_*` 是同一套路的小例子。
 
@@ -19,12 +16,11 @@ use avian3d::prelude::*;
 use bevy::anti_alias::fxaa::Fxaa; // FXAA 后处理抗锯齿（非 macOS 的默认抗锯齿）
 use bevy::core_pipeline::tonemapping::Tonemapping; // 色调映射模式
 use bevy::prelude::*;
-use bevy_inspector_egui::bevy_egui::{EguiGlobalSettings, PrimaryEguiContext}; // 调试 UI 设置与主上下文标记
 
 // 本项目自建标签组件：Controlled/SlapperInfantry/ActiveSlapper/Spinning 是操控相关标记，
 // Infantry*/GameLayer/PreciousCollision 等是单位与物理相关类型（详见 components/）。
 use crate::components::{
-    ActiveSlapper, Controlled, DartLaunch, GameLayer, Infantry, InfantryChassis, InfantryGimbal,
+    ActiveSlapper, Controlled, GameLayer, Infantry, InfantryChassis, InfantryGimbal,
     InfantryLaunchOffset, InfantryViewOffset, MainCamera, PreciousCollision, SlapperInfantry,
     Spinning,
 };
@@ -33,7 +29,6 @@ use crate::robomaster::prelude::{OutpostRoot, ScanArmor, Team};
 use crate::robomaster::vehicle::movement::VehicleDynamic; // 车辆加减速模型
 use crate::systems::spawn_text; // 生成左下角状态栏文字（实现在 systems/debug.rs）
 use crate::util::entity_query::HierarchyQuery; // 本项目自制的层级查询 SystemParam
-use bevy_metalfx::{MetalFxTemporalUpscaling, UpscaleFactor}; // macOS 时空上采样
 
 /// 前哨站根的标记组件（供扫描/结算系统筛选）。
 #[derive(Component)]
@@ -46,15 +41,7 @@ pub fn setup(
     mut commands: Commands,
     // `Res<T>`：只读访问全局资源，这里读 config.toml 解析出的仿真配置。
     config: Res<SimulationConfig>,
-    // `Option<ResMut<T>>`：可写资源，但"可能不存在"——没启用 egui 时该资源就不在，
-    // 用 Option 让本系统在两种情况下都能跑而不崩溃。
-    egui_global_settings: Option<ResMut<EguiGlobalSettings>>,
 ) {
-    // 关掉 egui 自动创建主上下文：本项目把 egui 挂在自己的主相机上（见下方 PrimaryEguiContext）。
-    if let Some(mut egui_global_settings) = egui_global_settings {
-        //auto_create_primary_context：是否自动创建 egui 的主上下文。
-        egui_global_settings.auto_create_primary_context = false;
-    }
     // 生成左下角状态栏等 2D 文字实体。
     spawn_text(&mut commands);
     // 平行光：`illuminance` 单位是勒克斯（lux），取自 config.render.illuminance；
@@ -73,7 +60,6 @@ pub fn setup(
         Transform::from_xyz(0.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
     ));
 
-    // Scene assets are spawned in load order by `ScenePlugin`, not here.
     // （中译：场景资产由 ScenePlugin 按加载顺序生成，不在本函数里。）
 
     // `spawn` 返回 `EntityCommands`，可继续 `.insert(...)` 往这个实体追加组件。
@@ -81,13 +67,11 @@ pub fn setup(
         // 主相机：`Camera3d` 是 3D 相机组件，`Camera` 是通用相机组件。
         Camera3d::default(),
         Camera {
-            // When Talos/ROS2 capture is enabled, the actual on-screen preview is a UI blit of the
-            // off-screen capture texture. Keep this camera inactive to avoid rendering twice.
             // （中译：启用 Talos/ROS2 捕获时，屏幕上看到的是离屏捕获纹理经 UI 贴回的预览画面；
             //   为避免同一场景渲染两遍，这台相机保持不激活。两个 `#[cfg]` 分支在编译期二选一。）
-            #[cfg(any(feature = "ros2", feature = "talos"))]
+            #[cfg(feature = "talos")]
             is_active: false,
-            #[cfg(not(any(feature = "ros2", feature = "talos")))]
+            #[cfg(not(feature = "talos"))]
             is_active: config.preview.enabled,
             // clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
@@ -111,28 +95,16 @@ pub fn setup(
             follow_offset: Vec3::from_array(config.camera.follow_offset),
         },
     ));
-    // `cfg!` 在运行期求值为 bool，但分支在编译期即被裁剪；MetalFX 是 macOS 专有的时空上采样。
-    if cfg!(target_os = "macos") && config.render.metalfx_temporal {
-        main_camera.insert(MetalFxTemporalUpscaling {
-            factor: UpscaleFactor::clamped(config.render.metalfx_scale),
-            frame_generation: config.render.metalfx_frame_generation,
-        });
-    } else if config.render.main_camera_fxaa {
-        // 非 macOS 走 FXAA：一种便宜的屏幕空间抗锯齿。
+    if config.render.main_camera_fxaa {
+        // FXAA：一种便宜的屏幕空间抗锯齿。
         main_camera.insert(Fxaa::default());
     }
-    if config.debug.egui {
-        // 让 egui 把界面渲染到这台相机上。
-        main_camera.insert(PrimaryEguiContext);
-    }
     // 标记这台相机是"捕获源"：talos/ros2 的离屏渲染会从它取图（见 capture/ 模块）。
-    #[cfg(any(feature = "ros2", feature = "talos"))]
+    #[cfg(feature = "talos")]
     main_camera.insert(crate::capture::CaptureSource);
 }
 
-/// Tags the two outposts inside `OUTPOST.glb`.
 /// 给 `OUTPOST.glb` 里的两座前哨站打标签。
-///
 /// `In<Entity>`：一次性系统的输入参数——调用方 `w.run(setup_outposts, outpost)` 传入的
 /// `root` 就在这里。这类系统不进每帧调度，而是被显式执行一次。
 pub fn setup_outposts(
@@ -158,34 +130,8 @@ pub fn setup_outposts(
     })
 }
 
-/// Finds the dart launch marker inside `GROUND.glb`.
-/// 在 `GROUND.glb` 里定位飞镖发射位标记节点。
-pub fn setup_dart_launch(
-    In(root): In<Entity>,
-    mut commands: Commands,
-    children: Query<&Children>,
-    name: Query<&Name>,
-) {
-    // 这里用 `for` 而非 `for_each`，因为要在命中后提前 `return`。
-    for entity in children.iter_descendants(root) {
-        let Ok(name) = name.get(entity) else {
-            continue;
-        };
-        if name.as_str() == "DART_LAUNCH_DIRECTION" {
-            // 打上 `DartLaunch` 标记，供飞镖发射系统筛选（见 systems/projectile.rs）。
-            commands.entity(entity).insert(DartLaunch);
-            return;
-        }
-    }
-
-    // 找不到就告警而不是崩溃：地图资产可能被替换过。
-    warn!("GROUND.glb is missing DART_LAUNCH_DIRECTION");
-}
-
 /// 把一个刚加载完成的机器人世界装配成可驾驶、可对战的车辆：刚体、装甲碰撞层、底盘、云台。
-///
 /// 调用时机：由 scene.rs 在每台机器人 `spawn` 并 `await` 就绪之后调用一次。
-///
 /// 本项目约定的 glTF 节点命名契约（缺一不可，改资产时必须保持一致）：
 ///   `<root> → VEHICLE → BASE`（底盘）、`VEHICLE → GIMBAL`（云台）；
 ///   云台下还有 `SHOT_DIRECTION`（炮口/发射点）与 `CAM_DIRECTION`（相机/瞄准点）。
@@ -309,6 +255,21 @@ pub fn setup_vehicle(
 }
 
 /// （中译：map 作为参数传入而没挂成组件——它只是"加载这一瞬间的指令"，不是世界需要长期保留的状态。）
+/*读取实体名字 name
+    ↓
+map.get(name) 精确查找
+    ↓
+Some → entry=value，结束
+None → 进入or_else分支
+    ↓
+遍历map所有(k,v):
+    实体name 去掉前缀k，得到rest?
+        ├─ 剥离失败 → None，下一个k
+        └─ 剥离成功，rest是不是以.开头？
+             ├─ 是 → Some(v)，find_map停止遍历，返回v
+             └─ 否 → None，继续下一个k
+遍历全部key都不满足 → 返回None
+ */
 pub fn setup_collision(
     // `In<(Entity, PreciousCollision)>`：一次性系统的输入是一个元组（根实体 + 名称→构造表）。
     In((root, map)): In<(Entity, PreciousCollision)>,
@@ -317,16 +278,80 @@ pub fn setup_collision(
     // `Query<&Name, With<Children>>`：`With<Children>` 是过滤器——只有"有子节点"的实体
     // 才会进入本查询结果（碰撞体正是挂在这些节点上）。
     name: Query<&Name, With<Children>>,
-) {
+// 【修改】返回值从 `()` 改为 `Result<Vec<Entity>, String>`，原因见函数末尾的"缺失节点检测"。
+// - `Ok(roots)`：`roots` 是这次真正挂上碰撞构造器的节点，供调用方（将来可做
+//   "等这些节点的碰撞体真的建好"的检查）使用；
+// - `Err(msg)`：构造表里有节点名在这棵子树中**一个都没匹配上**，消息会列出来是哪几个。
+) -> Result<Vec<Entity>, String> {
+    // 先只做"查表"，把要处理的 (实体, 构造指令) 收集起来，暂不动世界。
+    // 分成两趟（先收集、后插入）是为了在插入之前就能判断"哪些表名没被匹配到"。
+    let mut targets = Vec::new();
+    // 记录"构造表里被真正匹配到的键名"，用于最后反查有没有漏网的表项。
+    let mut matched = bevy::platform::collections::HashSet::new();
+    //iter_descendants()返回一个迭代器，每个元素是(&'a Entity)元组
+    //每个元素的实体是root的后代节点
     for e in children.iter_descendants(root) {
+        // 获取节点的名称也就是blender中节点的名称
+        // 例如：robot:123、cam:456
         let Ok(name) = name.get(e) else {
             continue;
         };
-        // 名字不在表里就跳过。`PreciousCollision` 对 HashMap 实现了 `Deref`，故可直接 `.get(...)`；
-        // `let-else` 把元组解构成四个借用字段。
-        let Some((constructor, layer, visibility, rigid)) = map.get(name.as_str()) else {
+        // 【修改】名字查表：先精确匹配；找不到再退化为"key 后紧跟一个点"的前缀匹配。
+        // 原因：DCC（Blender 等）导出重名节点时会自动追加 `.001` `.002` … 后缀，例如
+        // RMUC.glb 的地面被切成 GROUND_DENSE、GROUND_DENSE.001 … GROUND_DENSE.025 共 26 块。
+        // 只按精确名匹配会漏掉其中 25 块，导致车从没有碰撞体的地面穿下去。
+        // 注意不能用朴素的 starts_with：那样 FACE_x_TARGET_y_ACTIVE 会误配到
+        // FACE_x_TARGET_y_ACTIVATED（能量机关的靶位状态名）。
+        // `PreciousCollision` 对 HashMap 实现了 `Deref`，故可直接 `.get(...)`。
+        // 【修改】查表结果额外带上"匹配到的键名本身"（精确匹配时是节点名，前缀匹配时是表里
+        // 的 key），供下面的缺失检测使用。原代码只返回 `v`（构造指令）。
+        let entry = map
+            .get(name.as_str())
+            .map(|v| (name.as_str().to_owned(), v))
+            .or_else(|| {
+                //map.iter()返回一个迭代器，每个元素是(&'a str, &'a PreciousCollision)元组
+                //find_map()返回一个迭代器，每个元素是Option<&'a PreciousCollision>
+                map.iter().find_map(|(k, v)| {
+                    //strip_prefix()返回一个Option<&'a str>
+                    //如果k是name的前缀，返回Some(rest)
+                    //否则返回None
+                    /*示例：
+                    let s = "robot:123";
+                    let k = "robot:";
+                    let res = s.strip_prefix(k.as_str());
+                    // s 以 robot: 开头 → Some("123")
+                    let s2 = "cam:456";
+                    let res2 = s2.strip_prefix(k.as_str());
+                    // 不是robot:开头 → None */
+                    let rest = name.as_str().strip_prefix(k.as_str())?;
+                    // 如果rest以点开头，说明是前缀匹配，返回Some((k, v))
+                    // 否则返回None
+                    rest.starts_with('.').then_some((k.clone(), v))
+                })
+            });
+        // `let-else` 把元组解构成"匹配到的键名 + 四个借用字段"。
+        let Some((matched_key, (constructor, layer, visibility, rigid))) = entry else {
             continue;
         };
+        matched.insert(matched_key);
+        targets.push((e, (constructor, layer, visibility, rigid)));
+    }
+
+    // 【修改】缺失节点检测：构造表里声明了、但整棵子树一个都没匹配上的节点名。
+    // 这是**静默失败的高发区**——换了地图资源（如 GROUND.glb → RMUC.glb）而节点名对不上时，
+    // 旧代码什么都不报，场面表现为"车从地面掉下去"却查不到原因。这里直接把缺失的名字列出来。
+    let mut missing: Vec<_> = map.keys().filter(|name| !matched.contains(*name)).collect();
+    missing.sort(); // 排序只为让报错顺序稳定、便于比对
+    if !missing.is_empty() {
+        return Err(format!(
+            "scene {root:?} is missing collision nodes: {missing:?}"
+        ));
+    }
+
+    // 第二趟：真正插入组件。
+    let mut roots = Vec::with_capacity(targets.len());
+    for (e, (constructor, layer, visibility, rigid)) in targets {
+        roots.push(e);
         // `rigid` 是 `&Option<RigidBody>`；`if let Some(rigid)` 借出内部值。
         if let Some(rigid) = rigid {
             // 插入组件需要所有权：`*rigid`/`*layer` 拷贝（`RigidBody`/`CollisionLayers` 是 Copy），
@@ -341,5 +366,86 @@ pub fn setup_collision(
         if visibility == &Visibility::Hidden {
             commands.entity(e).insert(*visibility);
         }
+    }
+    // 一切正常：交回"这次处理过的节点"，供调用方按需检查碰撞体是否真的建成。
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    //! `setup_collision` 的回归测试。重点是锁住两件事：
+    //! 1. 构造表里声明了却没匹配上的节点名必须报错（换地图时最常见的静默失败）；
+    //! 2. `.001` / `.002` 这类导出后缀仍能匹配（RMUC.glb 的地面就是这么切块的）。
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use std::collections::HashMap;
+
+    /// 搭一棵 `root → 若干命名节点 → 各一个叶子` 的树。
+    /// 中间层必须真的有 `Children`，因为 `setup_collision` 的查询是 `Query<&Name, With<Children>>`。
+    /// `Children` 的字段是私有的，所以只能借 `add_child` 让引擎自己维护父子关系。
+    fn tree(names: &[&str]) -> (World, Entity) {
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        for name in names {
+            let node = world.spawn(Name::new(name.to_string())).id();
+            world.entity_mut(root).add_child(node);
+            let leaf = world.spawn_empty().id();
+            world.entity_mut(node).add_child(leaf);
+        }
+        (world, root)
+    }
+
+    fn entry(name: &str) -> PreciousCollision {
+        PreciousCollision(HashMap::from([(
+            name.to_string(),
+            (
+                ColliderConstructorHierarchy::new(
+                    ColliderConstructor::TrimeshFromMeshWithConfig(TrimeshFlags::all()),
+                ),
+                GameLayer::environment_collision_layers(),
+                Visibility::Visible,
+                Some(RigidBody::Static),
+            ),
+        )]))
+    }
+
+    /// `run_system_once_with` 是双层 Result：外层是"系统跑没跑起来"，
+    /// 内层才是 `setup_collision` 自己返回的 `Result<Vec<Entity>, String>`。
+    fn run(world: &mut World, root: Entity, map: PreciousCollision) -> Result<Vec<Entity>, String> {
+        world
+            .run_system_once_with(setup_collision, (root, map))
+            .expect("setup_collision 应当能正常跑起来")
+    }
+
+    #[test]
+    fn matched_node_is_given_a_collider_constructor() {
+        let (mut world, root) = tree(&["GROUND_DENSE"]);
+        let result = run(&mut world, root, entry("GROUND_DENSE"));
+        assert!(result.is_ok(), "匹配到了却报错：{result:?}");
+        assert_eq!(result.unwrap().len(), 1, "应当只有一个节点挂上构造器");
+    }
+
+    #[test]
+    fn exported_duplicate_suffixes_still_match() {
+        // RMUC.glb 把地面切成 GROUND_DENSE、GROUND_DENSE.001 … 共 26 块，
+        // 构造表里只有一条 "GROUND_DENSE"，靠前缀匹配覆盖其余分块。
+        let (mut world, root) = tree(&["GROUND_DENSE", "GROUND_DENSE.001", "GROUND_DENSE.002"]);
+        let result = run(&mut world, root, entry("GROUND_DENSE"));
+        assert!(result.is_ok(), "后缀分块应当被匹配到：{result:?}");
+        assert_eq!(result.unwrap().len(), 3, "三块地面都要挂上构造器");
+    }
+
+    #[test]
+    fn unmatched_table_entry_is_reported() {
+        // 换地图后节点名对不上时最容易静默失败：这里必须报出缺的是哪个名字。
+        let (mut world, root) = tree(&["GROUND_DENSE"]);
+        let mut map = entry("GROUND_DENSE");
+        let template = map.0.remove("GROUND_DENSE").unwrap();
+        map.0.insert("NOT_IN_THIS_MAP".to_string(), template);
+        let error = run(&mut world, root, map).unwrap_err();
+        assert!(
+            error.contains("NOT_IN_THIS_MAP"),
+            "报错里应当点名缺失的节点，实际是：{error}"
+        );
     }
 }

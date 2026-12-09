@@ -1,11 +1,9 @@
 //! 无锁三缓冲读写原语（SPSC：单生产者 / 单消费者，跨线程或跨进程）。
-//!
 //! 【要解决什么】一个线程写、另一个线程读同一份数据。用锁（Mutex）会让"写"经常等"读"，
 //! 高频图像场景下帧率被拖垮。**三缓冲**用三个槽 + 一个原子控制字实现：
 //! - **写者不阻塞读者**：写者只往自己私有的 write 槽写，从不碰别人正在读的槽，故永不等待；
 //! - **读者总拿到最新完整帧**：`publish` 原子地把"刚写好的槽"标为 ready，读者每次取走
 //!   整个槽，永远不会读到"写了一半"的撕裂帧（只会跳过中间被覆盖的帧——这正是想要的）。
-//!
 //! 【三槽的分工】任一时刻相邻的"状态字节"只编码两件事：低 2 位 = ready 槽下标，
 //! 最高位 `FLAG_NEW` = 是否有尚未被读走的新数据。三个槽在"写 / 就绪 / 已读"三种角色间
 //! 轮转，本原语就是维护这个轮转。初始状态见 layout.rs 的三缓冲 Default 实现。
@@ -21,8 +19,6 @@ pub struct TripleBufferProducer<'a, S> {
 }
 
 impl<'a, S> TripleBufferProducer<'a, S> {
-    /// 创建生产者
-    ///
     /// # Safety
     /// 调用者必须确保只有一个生产者存在
     /// （`unsafe` 的原因：要保证"单写者"才能无锁安全，编译器无法验证这一点。）
@@ -38,7 +34,6 @@ impl<'a, S> TripleBufferProducer<'a, S> {
         }
     }
 
-    /// 获取可写槽位的可变引用
     /// 写入期间不触碰共享状态，所以随便写多久都不会阻塞读者。
     pub fn borrow_mut(&mut self) -> &mut S {
         &mut self.slots[*self.write_idx as usize]
@@ -132,10 +127,6 @@ impl<'a, S> TripleBufferConsumer<'a, S> {
         }
     }
 
-    /// Check if new data is available without consuming it
-    ///
-    /// This is useful for non-blocking polling of data availability.
-    /// Returns `true` if a call to `borrow()` would return `Some(_)`.
     /// 只查 FLAG_NEW、不改变状态，因此可反复轮询而不"消费"数据。
     /// `#[must_use]`：返回值被忽略时编译器会警告（提醒别漏判结果）；
     /// `#[allow(dead_code)]`：本 crate 暂时没人调用，先别报"未使用"警告。

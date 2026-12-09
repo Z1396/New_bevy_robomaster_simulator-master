@@ -1,6 +1,5 @@
 //! 系统模块总入口：把每个子模块的系统函数与类型重导出为 `crate::systems::*`，
 //! 并定义本项目的四个调度阶段（SystemSet）。
-//!
 //! `GameplaySystems` 在 main.rs 的 `configure_sets` 里被 `.chain()` 串起来，
 //! 于是每帧严格按 Input → GameLogic → Camera → Cleanup 的顺序执行。
 
@@ -12,7 +11,6 @@ mod gimbal_pid;
 mod input;
 mod projectile;
 mod spin;
-mod uav;
 pub use camera::*;
 pub use chassis_observation::*;
 pub use controller::*;
@@ -21,7 +19,6 @@ pub use gimbal_pid::*;
 pub use input::*;
 pub use projectile::*;
 pub use spin::*;
-pub use uav::*;
 
 use bevy::prelude::*;
 

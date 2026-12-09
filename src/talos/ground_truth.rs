@@ -1,15 +1,12 @@
 //! 真值（ground truth）发布：把仿真世界的"标准答案"发给外部视觉算法，用于评测/训练。
-//!
 //! 【发布内容与单位】每帧打包一批 `GroundTruthBatch`（布局见 talos-ipc/layout.rs），包含：
 //! - **全体战车**（含敌方、`Without<Controlled>` 与 `With<Controlled>` 两查询合并）：
 //!   世界位置（米，ROS 系）、偏航角 `yaw`（弧度）、偏航角速度 `vyaw`（rad/s）、
 //!   阵营 `team`（0=红/1=蓝）、装甲标签 `armor_label`；
 //! - **能量机关**：中心位置（米，ROS 系）、当前旋转角 `current_angle`（弧度）、
 //!   旋转方向 `direction`、机关状态/目标激活状态，以及正弦运动参数。
-//!
 //! 【坐标对齐】所有位置/角速度先经 `M_ALIGN_MAT3` 从 Bevy(Y-up) 转到 ROS(Z-up) 系
 //! （见 plugin.rs），与图像/位姿通道保持一致，视觉端无需再变换。
-//!
 //! 与图像/位姿一样在 `Last` 阶段发布（注册见 plugin.rs），保证时间戳统一。
 
 use crate::components::{Controlled, Infantry};
@@ -64,10 +61,6 @@ fn rune_mode_to_u8(m: &RuneMode) -> u8 {
     }
 }
 
-/// Compute yaw in the ROS reference frame from a Bevy GlobalTransform.
-///
-/// The alignment matrix maps Bevy (Y-up) → ROS (Z-up).
-/// We convert the rotation quaternion through the alignment to extract the Z-up yaw.
 /// 返回值单位：**弧度**。做法：把旋转经 `M_ALIGN_MAT3` 换到 ROS 系后，取其绕 ROS Z 轴
 /// 的偏航角（下称 `yaw`）。
 /// ⚠ 注意：**当前实现取到的并不是 yaw**，而是绕 X 轴的角（roll），详见函数体内注释。
@@ -120,7 +113,6 @@ pub fn publish_ground_truth_system(
     batch.frame_seq = frame_seq;
     batch.timestamp_ns = timestamp_ns;
 
-    // Collect robot ground truth from all infantry robots
     // `iter().chain(...)`：把两个查询的迭代器首尾相接，一次 for 循环遍历全部战车。
     let all_robots = infantry_query.iter().chain(controlled_query.iter());
 

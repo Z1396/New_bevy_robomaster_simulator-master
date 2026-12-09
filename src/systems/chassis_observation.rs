@@ -1,6 +1,5 @@
 //! 底盘运动学观测：把物理引擎里的速度/角速度换算成"机身系"的运动学量（供
 //! Talos/ROS2 作为真值下发），并推导麦轮四轮的线速度/角速度。
-//!
 //! 坐标约定：Bevy 世界为 Y-up 右手系（前 = -Z、右 = +X、上 = +Y）；而机器人机体用"前-左-上"
 //! 惯例，故本文件有 `bevy_local_to_body` / `bevy_to_body_quat` 两处轴系重映射。
 //! 相关：位姿的 ROS Z-up 对齐矩阵 `M_ALIGN_MAT3` 见 talos/ipc 侧。
@@ -78,7 +77,6 @@ pub fn update_chassis_observation(
         *previous = PreviousKinematicState::default();  // 重置差分历史（车辆不存在时）
         return;
     };
-    // 计算当前帧的时间戳和间隔
     let stamp_s = time.elapsed_secs_f64();// 采样时刻（秒）
     let dt_s = time.delta_secs();   // 距上一帧的间隔（秒）
     let rotation = chassis_tf.compute_transform().rotation;// 车身旋转矩阵

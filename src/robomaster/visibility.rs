@@ -1,16 +1,13 @@
 //! "有状态外观"基础设施：让实体能随状态（未激活/激活中/已激活/已完成）切换**材质或可见性**。
-//!
 //! 典型用途：能量机关的灯带、装甲点亮的贴图、机关激活时的发光切换——同一批实体在
 //! 不同状态下显示不同样子。本文件把"怎么改外观"抽象成三件套：
 //! - `Activation`：四态枚举，是"当前是什么状态"的统一词汇；
 //! - `Control` trait：`set(state, param)` 一个方法，把某状态应用到某个实体（或其整棵子树）；
 //! - `Controller` 枚举：`Material` / `Visibility` / `Combined` 三种具体表现控制器。
-//!
 //! 外加两个便利工具：`StatefulAppearance`（打包"材质库 + 可见性查询"的 SystemParam，
 //! 免得每个系统写一长串参数）、`MaterialCache`（把材质"熄灭副本"缓存起来，避免重复建材质）。
 //! 本文件还提供三个 `macro_export` 宏（`visibility!` / `material!` / `internal_assign_hack!`），
 //! 供 construct 等模块用声明式语法快速拼出 Controller。
-//!
 //! 面向新手：本文件是"trait + 枚举 + SystemParam + 宏"的综合范例，读时先抓 `Control::set`
 //! 这条主线，再回头看宏只是"减轻样板代码"的语法糖。
 
@@ -19,7 +16,7 @@ use bevy::app::App;
 use bevy::asset::AssetId;
 use bevy::color::LinearRgba;
 use bevy::ecs::system::lifetimeless::{Read, Write};
-use bevy::prelude::{Children, Plugin, Resource};
+use bevy::prelude::{Children, DetectChangesMut, Plugin, Resource};
 use bevy::{
     asset::{Assets, Handle},
     camera::visibility::Visibility,
@@ -112,7 +109,10 @@ impl Control for Controller {
                 // `get_mut` 返回 Result：实体没有 MeshMaterial3d 组件时安静跳过（不 panic）。
                 // `mesh_material.0` 就是那份材质句柄，直接替换即完成"换材质"。
                 if let Ok(mut mesh_material) = param.mesh_materials.get_mut(*entity) {
-                    mesh_material.0 = apply.clone()
+                    // 【修改】`mesh_material.0 = apply.clone()` → `set_if_neq(...)`：
+                    // 直接写字段**即使材质没变也会打上"已变更"标记**，触发下游渲染系统重绘；
+                    // `set_if_neq` 只在真的换材质时才写，状态不变时完全不产生渲染更新。
+                    mesh_material.set_if_neq(MeshMaterial3d(apply.clone()));
                 }
             }
             // 显隐分支：算出"要让谁显示(show)、让谁隐藏(hide)"，hide 是个三元素数组（其余三个状态）。
@@ -127,8 +127,14 @@ impl Control for Controller {
                 // `into_iter().flatten()`：把 `[Option<Entity>; 3]` 摊平成"只含 Some 的实体迭代器"，
                 // 跳过所有 None（对应"该状态没有这个位置的实体"）。
                 for entity in hide.into_iter().flatten() {
-                    // `set_visibility`：本项目工具函数，写 Visibility 组件；结果按理必成功故 unwrap。
-                    set_visibility(*entity, Visibility::Hidden, &mut param.visibilities).unwrap();
+                    // 【修改】一个网格可能同时代表多个激活状态（例如"激活中"和"已激活"共用
+                    // 同一个 mesh）。旧代码会把当前状态**正要显示**的那个 mesh 也一并隐藏，
+                    // 结果该状态什么都看不见。这里跳过与 show 相同的实体。
+                    if Some(*entity) != *show {
+                        // `set_visibility`：本项目工具函数，写 Visibility 组件；结果按理必成功故 unwrap。
+                        set_visibility(*entity, Visibility::Hidden, &mut param.visibilities)
+                            .unwrap();// .unwrap() 是因为按理必成功，所以不检查错误。语法上表示"如果失败，直接 panic"。
+                    }
                 }
                 // 若该状态确实有 show 实体，则显式设为 Visible（可能从上次的 Hidden 恢复）。
                 if let Some(show) = show {
@@ -312,7 +318,6 @@ where
 /// 它解决的问题：`visibility!` / `material!` 里已经声明了 `_deactivated/_activating/_activated/_completed`
 /// 四个局部变量，但**该给哪个变量赋值**取决于宏调用时写的状态名（如 `deactivated`）。
 /// 宏匹配到状态标识符后会展开成对应变量的赋值语句，从而无需重复写四遍。
-///
 /// `#[macro_export]`：把宏导出到 crate 根，供其它 crate/模块以 `$crate::internal_assign_hack!` 使用。
 /// `(@internal ...)` 这种以 `@` 开头的"标签"是宏的惯用内部规则写法，用于区分外层调用与内部递归。
 /// 注意各臂参数收尾的变量名并非都用得上（如 deactivated 臂只写 `$d`），这是刻意的"占位"。

@@ -1,15 +1,12 @@
 //! 能量机关装配：把 POWER.glb 场景里的节点（按名字）加工成运行期组件。
-//!
 //! 何时被调用：不是每帧系统，而是由场景加载流程显式调用——scene.rs 在
 //! `spawn(scene("POWER.glb"))` 之后执行 `w.run(setup_power_rune, (power_rune_root, instance))`
 //!（见 scene.rs 第 237 行附近）；随后 scene.rs 再用 `power_rune_collision` 表给各节点生成碰撞体。
-//!
 //! 命名契约（跨文件！必须与 POWER.glb 的节点名、scene.rs 的 `power_rune_collision` 三方一致）：
 //! - `FACE_{i}`：第 i 个面的根（i 从 1 开始）；
 //! - `FACE_{i}_R_POWERED` / `FACE_{i}_R_UNPOWERED`：面根灯的点亮/熄灭两级；
 //! - `FACE_{i}_TARGET_{j}_{STATE}`：第 j 个靶位的某显示阶段节点，STATE ∈ {DISABLED, ACTIVE, ACTIVATED, COMPLETED}；
 //! - `FACE_{i}_TARGET_{j}_PADDING` / `_LEGGING_PROGRESSING` / `_LEGGING_{k}`：装饰件。
-//!
 //! 装配做的事：遍历节点名建 `name_map` → 找出所有面 → 逐面解析大小/阵营/顺时针 →
 //! 组装 5 个靶位的控制器（`RuneVisual`）→ 把 `PowerRune` / `PowerRuneMechanism` /
 //! `PowerRuneRotation` / `PowerRuneVisuals` 一并插到面实体上。
@@ -251,7 +248,6 @@ pub(super) struct PowerRuneConstructorPlugin;
 
 impl bevy::app::Plugin for PowerRuneConstructorPlugin {
     fn build(&self, _app: &mut bevy::app::App) {
-        // `setup_power_rune` is invoked by the scene load sequence, not by an event.
         // 中文：`setup_power_rune` 由场景加载流程调用，而不是由事件触发，所以这里无需注册。
     }
 }

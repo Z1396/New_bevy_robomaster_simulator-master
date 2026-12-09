@@ -1,12 +1,10 @@
 //! 程序入口：Bevy 应用的"装配车间"。
-//!
 //! 新手 30 秒理解 ECS 架构（本项目基于 Bevy 0.19）：
 //! - Entity 实体 = 一个 ID；Component 组件 = 挂在实体上的数据；System 系统 = 普通函数，
 //!   通过函数参数声明自己需要哪些数据，由引擎自动注入并并行调度；
 //! - Resource 资源 = 全局唯一的数据（配置、统计计数器、输入状态等）；
 //! - 游戏逻辑散布在 systems/、robomaster/ 等模块的系统函数里，本文件只负责组装：
 //!   注册插件 → 创建全局资源 → 把每个系统登记到调度时间表 → 启动主循环。
-//!
 //! 每帧的 Update 阶段按四个 SystemSet 串行执行（见 main() 中 configure_sets）：
 //!   Input（采样输入/切换操控）→ GameLogic（游戏规则）→ Camera（相机跟随）→ Cleanup（清理）。
 //! 其它调度时机：Startup（启动时跑一次）、PostUpdate（每帧收尾，发射子弹在
@@ -26,13 +24,10 @@ mod scene;
 mod setup;
 mod statistic;
 mod systems;
-mod telemetry;
 mod util;
 
 // 条件编译：`#[cfg(feature = "...")]` 只在 Cargo.toml [features] 里启用了对应
-// feature 时才编译这段代码。ros2 / talos 是两套互斥的"相机数据输出"方案。
-#[cfg(feature = "ros2")]
-mod ros2;
+// feature 时才编译这段代码。当前只保留 talos 这一套"相机数据输出"方案。
 #[cfg(feature = "talos")]
 mod talos;
 
@@ -44,8 +39,6 @@ use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings, WgpuSe
 use bevy::render::{RenderPlugin, RenderSystems}; // 渲染插件与渲染阶段调度集合
 use bevy::window::PresentMode; // 垂直同步/呈现方式
 use bevy::winit::WinitSettings; // 窗口循环（winit 是底层窗口库）行为配置
-use bevy_inspector_egui::bevy_egui::EguiPlugin; // 调试 UI 框架
-use bevy_inspector_egui::quick::WorldInspectorPlugin; // 运行时实体/组件检视器
 use std::sync::atomic::AtomicBool; // 原子布尔：跨线程安全读写而不加锁
 
 // 引入项目里的组件、插件、系统等。
@@ -57,18 +50,15 @@ use crate::setup::setup;
 use crate::statistic::ProjectileStatistics;
 use crate::systems::{
     ChassisObservationFrame, ControllerState, GameplaySystems, PreviousKinematicState,
-    change_appearance, cleanup_projectiles, clear_controller_input, controller_dart_just_pressed,
-    controller_shoot_pressed, dart_launch, following_controls, freecam_controls, gimbal_controls,
-    gimbal_pid_controls, projectile_aerodynamics, projectile_launch, remote_gimbal_controls,
-    remote_vehicle_controls, sample_gamepad_controller, sample_keyboard_controller,
-    screenshot_on_f2, screenshot_saving, setup_projectile, spin_display_vehicle,
-    switch_slapper_control, uav_launch, update_auto_aim_subscription, update_chassis_observation,
-    update_help_text, vehicle_controls,
+    ProjectileLaunchQueue, change_appearance, cleanup_projectiles, clear_controller_input,
+    controller_shoot_pressed, following_controls,
+    freecam_controls, gimbal_controls, gimbal_pid_controls, projectile_aerodynamics,
+    projectile_launch, projectile_launch_dispatch, remote_gimbal_controls, remote_vehicle_controls,
+    sample_gamepad_controller, sample_keyboard_controller, screenshot_on_f2, screenshot_saving,
+    setup_projectile, spin_display_vehicle, switch_slapper_control,
+    update_auto_aim_subscription, update_chassis_observation, update_help_text, vehicle_controls,
 };
-use bevy_metalfx::MetalFxPlugin;
 
-#[cfg(feature = "ros2")]
-use crate::ros2::plugin::ROS2Plugin;
 #[cfg(feature = "talos")]
 use talos::TalosPlugin;
 
@@ -138,28 +128,6 @@ fn fixed_time_from_config(config: &SimulationConfig) -> Time<Fixed> {
     Time::<Fixed>::from_hz(config.physics.fixed_hz.max(1.0))
 }
 
-/// talos 与 ros2 两套捕获通道的启用仲裁：ROS2 的捕获上下文已存在时默认跳过
-/// talos（两者都想占用离屏相机渲染），可用环境变量强制启用 talos。
-#[cfg(feature = "talos")]
-fn should_enable_talos_plugin(_app: &App) -> bool {
-    #[cfg(feature = "ros2")]
-    let ros_capture_active = app
-        .world()
-        .contains_resource::<crate::ros2::capture::RosCaptureContext>();
-    #[cfg(not(feature = "ros2"))]
-    // ros_capture_active 为 false，确保 talos 插件被启用。
-    // 因为 ros2 捕获通道未激活，所以 talos 插件会占用离屏相机渲染。
-    let ros_capture_active = false;
-    // `DAEDALUS_FORCE_TALOS_CAPTURE=1` 环境变量：强制启用 talos 捕获通道。std::env::var表示读环境变量。
-    let force_talos_capture = std::env::var("DAEDALUS_FORCE_TALOS_CAPTURE")
-        // `map(|v| v == "1")`：如果环境变量存在且值为 "1"，就返回 true；否则返回 false。
-        .map(|v| v == "1")
-        // `unwrap_or(false)`：如果环境变量不存在或值不是 "1"，就返回 false。
-        .unwrap_or(false);
-    // 如果 ROS2 捕获通道已激活，且未强制启用 talos 捕获通道，就跳过 talos 插件。
-    !ros_capture_active || force_talos_capture
-}
-
 fn main() {
     // `App` 是 Bevy 应用的容器：所有插件、资源、系统都注册到它身上，最后 run() 启动主循环。
     let config = SimulationConfig::default();
@@ -200,21 +168,11 @@ fn main() {
     // insert_resource()：插入全局资源（类型必须实现 Default）。
     // WinitSettings::continuous()：开启连续渲染模式（默认是"无变化不重绘"的省电模式）。
     app.insert_resource(WinitSettings::continuous());
-    //添加插件(egui插件，世界检查器插件)
-    if config.debug.egui {
-        // `EguiPlugin`：egui 插件（提供 egui 界面）。
-        app.add_plugins(EguiPlugin::default());
-        if config.debug.inspector {
-            // `WorldInspectorPlugin`：世界检查器插件（显示场景中的所有实体、组件、系统等）。
-            app.add_plugins(WorldInspectorPlugin::new());
-        }
-    }
 
     // ---- 注册插件与全局资源 ----
     // `add_plugins`：插件 = 一组"注册资源+系统"的打包单元，Bevy 的一切功能都来自插件。
     //Startup → PreUpdate → Update → PostUpdate → Last（标准插件执行顺序）
     app.add_plugins(RoboMasterPlugins)// `RoboMasterPlugins` 是本项目 robomaster/ 模块的自定义插件包（车辆/装甲/能量机关）添加碰撞体被命中判定系统。
-        .add_plugins(MetalFxPlugin)//金属特效插件让 Mac 上的 Bevy 游戏用 MetalFX 做低渲染高输出的性能优化插件，非 Mac 平台自动失效。如果你不在 Mac 上开发或分发，可以忽略它
         .add_plugins(crate::scene::ScenePlugin)//场景插件
         .add_plugins(ConfigPlugin)//配置插件
         //`init_resource`：用 Default::default() 创建全局资源（类型必须实现 Default）；
@@ -237,10 +195,15 @@ fn main() {
         // 子弹冷却时间资源
         .insert_resource(ProjectileCooldown(Timer::from_seconds(
             config.projectile.cooldown, // 开火冷却时间（秒）
-            TimerMode::Once,  // TimerMode::Once 表示只在启动时执行一次，后续每帧都重置
+            // `TimerMode::Once`：到点后**保持 finished、不再前进**（不像 `Repeating` 会自动重来）。
+            // 所以 `projectile_launch` 里每次开火成功后必须手动 `cooldown.reset()`，
+            // 否则 `is_finished()` 恒为真、每帧都能开火。
+            TimerMode::Once,
          )))
+        // 延迟出膛队列：开火触发后按 config.projectile.launch_delay 延迟生成弹丸
+        .insert_resource(ProjectileLaunchQueue::default())
         // `Startup` 系统只在启动时执行一次（创建相机、灯光、子弹材质、飞镖资产等一次性初始化）。
-          .add_systems(Startup, (setup, setup_projectile))
+        .add_systems(Startup, (setup, setup_projectile))
         //`add_observer`：注册观察者——不进每帧调度表，而是"事件发生时被调用"的回调。
         // on_hit/on_activate 响应能量机关的命中/激活事件。
          .add_observer(on_hit)
@@ -298,7 +261,6 @@ fn main() {
                 .chain()
                 .in_set(GameplaySystems::Input),
 
-                // GameLogic phase
                 // 【修改】新增 spin_display_vehicle：展示战车闲置自转（提交 b120db1）。
                 // 放在 GameLogic（晚于 Input 阶段）：Tab 选中时 Input 阶段插入的
                 // ActiveSlapper 在本阶段前生效，自转系统同帧失配实现"瞬停"。
@@ -351,17 +313,13 @@ fn main() {
                 .after(TransformSystems::Propagate)
                 .run_if(controller_shoot_pressed),// run_if：只在按下射击键时发射子弹
         )
-        // 发射飞镖
-        .add_systems(
-            PostUpdate,
-            dart_launch
-                .after(TransformSystems::Propagate)
-                .run_if(controller_dart_just_pressed),// run_if：只在按下飞镖键时发射飞镖
-        )
         // // 无人机检测模块：UAV_LAUNCH_DIRECTION（默认 p 键）
-        // .add_systems(PostUpdate, uav_launch.after(TransformSystems::Propagate))
         //FixedUpdate：固定频率调度（默认随物理 120Hz），空气阻力按固定步长计算更稳定。
-        .add_systems(FixedUpdate, projectile_aerodynamics);
+        // 延迟出膛必须排在空气阻力之前：先到点出膛，再对本帧新弹丸施力。
+        .add_systems(
+            FixedUpdate,
+            (projectile_launch_dispatch, projectile_aerodynamics).chain(),
+        );
 
     // FPS/帧时间诊断日志（config.toml 的 debug.diagnostics 开关）
     if config.debug.diagnostics {
@@ -371,30 +329,11 @@ fn main() {
         ));
     }
 
-    // 两个可选集成：ros2 是 ROS2 话题输出（机器人侧），talos 是本项目对接
-    // 视觉程序的图像/位姿通道。都用 `#[cfg]` 块包裹，未启用 feature 时整块不编译。
-    #[cfg(feature = "ros2")]
-    {
-        app.add_plugins(ROS2Plugin::default());
-        info!("ROS2 integration enabled");
-    }
-    #[cfg(not(feature = "ros2"))]
-    {
-        info!("ROS2 integration disabled");
-    }
-
+    // Talos：对接视觉程序的图像/位姿通道。未启用 talos feature 时整块不编译。
     #[cfg(feature = "talos")]
     {
-        // should_enable_talos_plugin：根据环境变量判断是否启用 talos 插件。
-        if should_enable_talos_plugin(&app) {
-            app.add_plugins(TalosPlugin::default());
-            info!("talos integration enabled");
-        } else {
-            info!(
-                "talos integration skipped: ROS2 capture already active \
-                 (set DAEDALUS_FORCE_TALOS_CAPTURE=1 to override)"
-            );
-        }
+        app.add_plugins(TalosPlugin::default());
+        info!("talos integration enabled");
     }
 
     // 一切注册完毕，进入主循环：每帧按"调度表"执行所有系统，直到窗口关闭。

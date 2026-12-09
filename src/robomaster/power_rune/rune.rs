@@ -1,11 +1,9 @@
 //! 能量机关的组件宿主与每帧更新：把状态机（state.rs）、旋转（rotation.rs）、
 //! 可视化（visual.rs）绑到"面"实体上，并驱动它们每帧运转。
-//!
 //! 相关组件：
 //! - `PowerRune`：静态信息（所属队伍、小/大机关规格）；
 //! - `PowerRuneMechanism`：动态状态机（内含 `MechanismState`）；
 //! - `PowerRuneRotation` / `PowerRuneVisuals`：分别定义在 rotation.rs / visual.rs。
-//!
 //! 三个更新系统按顺序 `.chain()`（见文件末的插件）：
 //! `rune_activation_tick`（按时间推进状态机 + 同步旋转）→
 //! `apply_power_rune_visuals`（按新状态刷新显示）→

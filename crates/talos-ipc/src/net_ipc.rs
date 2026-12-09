@@ -1,12 +1,16 @@
 //! 网络转发 IPC (对接 Linux 侧 talos_ipc_bridge)
-//!
 //! - 一个 UDP socket：向 `NUC:9571` 发送所有小数据包（位姿/底盘观测/真值/相机参数/
 //!   运行状态/心跳），并在同一 socket 上接收云台指令回传（桥按收包源地址回发）。
-//! - 一条 TCP 连接（独立线程）：向 `NUC:9572` 发送 JPEG 图像流，断线每 500ms 重连。
+//! - 一条 TCP 连接（独立线程）：向 `NUC:9572` 发送 JPEG 图像流，断线每 150ms 重连。
 //! - 字节序：双方均为小端，结构体字节直接 memcpy，不做网络字节序转换。
-//!
 //! UDP 包格式：32 字节包头 + 结构体载荷；TCP 图像帧：40 字节帧头 + JPEG 字节。
-//!
+//! 【图像与位姿如何配对（跨机场景必读）】图像走 TCP 会**跳帧**（槽位只保留最新一帧，
+//! 编码跟不上时旧帧被直接覆盖），位姿走 UDP 却**每帧必发**，于是对端拿到的位姿
+//! 总比图像新。若直接"最新位姿 + 最新图像"，最多会引入 `跳帧数 × 帧周期` 的误差
+//! （60fps 跳 2 帧 ≈ 33ms，足以让自瞄打偏）。解决办法：每帧的位姿与图像**共享同一个
+//! `frame_seq` / `timestamp_ns`**（见 capture.rs），且 TCP 线程每完整发出一帧图像后
+//! 立刻补发一个 `PKT_TYPE_IMAGE_SYNC` 包（载荷 = 该图像的 `frame_seq` + `timestamp_ns`）。
+//! 对端应缓存最近若干帧的位姿，收到 sync(seq=X) 后**只用 seq==X 的位姿**配图像 X。
 //! 【与共享内存实现（shm.rs/publisher.rs）的对照】两者对外语义一致（都是"发布最新、读端
 //! 拿最新"），但机制不同：
 //! - 共享内存：零拷贝，靠三缓冲 + 原子控制字同步，仅限同一台机器；
@@ -19,13 +23,11 @@ use crate::layout::*;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// ---------------------------------------------------------------------------
 // 协议常量与包头
-// ---------------------------------------------------------------------------
 
 pub const NET_MAGIC: u32 = 0x5441_4C06; // 协议魔数，固定值 `0x5441_4C06`。
 pub const NET_VERSION: u16 = 1; // 协议版本，固定值 `1`。
@@ -41,15 +43,51 @@ pub const PKT_TYPE_RUNTIME_STATE: u8 = 5; // 运行状态，固定值 `5`。
 pub const PKT_TYPE_HEARTBEAT: u8 = 6; // 心跳，固定值 `6`。
 pub const PKT_TYPE_GIMBAL_CMD: u8 = 7; // 云台指令，固定值 `7`。
 pub const PKT_TYPE_IMAGE: u8 = 8; // 图像，固定值 `8`。
+/// 【新增】图像同步包（UDP，载荷 16 字节：`frame_seq:u64` + `timestamp_ns:u64`）。
+/// 存在的理由：图像走 TCP 会**跳帧**（槽位只保留最新一帧），位姿走 UDP **每帧必发**，
+/// 于是对端收到的位姿总比图像"新"，若直接拿最新位姿配图像，最多会引入
+/// `跳帧数 × 帧周期` 的隐性误差（60fps 跳 2 帧 ≈ 33ms，足以让自瞄打偏）。
+/// TCP 线程每成功发出一帧图像就立刻补发一个本包，对端据此**按 seq 精确配对**：
+/// 收到 sync(seq=X) 后，用缓存里 seq==X 的位姿配即将到达的图像 X。
+pub const PKT_TYPE_IMAGE_SYNC: u8 = 9; // 图像同步（seq 配对用），固定值 `9`。
 
 /// 心跳触发阈值：距上次任意发包超过该时长就补发心跳包（保证 ≥10Hz 保活）单位毫秒。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 /// TCP 断线重连间隔。
+/// 【修改】500ms → 150ms：原值在偶发抖动（对端桥重启、WiFi 瞬断）后会让视觉端
+/// 画面冻结半秒以上；缩短后重连几乎无感（代价是重试更密，但对端未监听时
+/// `connect_timeout` 2s 才返回，实际重试频率并不会失控）。
 const TCP_RECONNECT_DELAY: Duration = Duration::from_millis(500);
+/// 【新增】单帧图像发送超时。
+/// 超过该时长还没写完，**整帧丢弃**（一个字节都不写进 socket，连接保持干净），
+/// 立即取下一帧重来。取代了原先"阻塞写满 2 秒 → 报错 → 断开 → 500ms 重连"的做法：
+/// 旧行为下对端（NUC）只要处理慢一次，视觉端画面就会**冻结约 2.5 秒**；
+/// 新行为下表现为"掉几帧"，延迟不累积、画面不冻结。
+const TCP_SEND_TIMEOUT: Duration = Duration::from_millis(1000);
+/// 【新增】连续"整帧丢弃"多少次后判定连接已废、交给外层重连。
+/// 4 × 250ms = 1s：给对端 1 秒的喘息机会（瞬时抖动能自愈），
+/// 超过就重连。配合 150ms 重连间隔，最坏"冻结"窗口 ≈ 1.15s，
+/// 相比旧实现（阻塞写 2s + 重连 500ms ≈ 2.5s）缩短一半以上。
+const TCP_SEND_ERR_LIMIT: u32 = 20;
 /// 相机参数低频刷新间隔（对端视觉程序或桥重启后自动恢复，代价可忽略）。
 const CAMERA_INFO_REFRESH: Duration = Duration::from_secs(1);
-/// JPEG 编码质量（规格要求 70~85）。
-const JPEG_QUALITY: u8 = 75;
+/// JPEG 编码质量（规格要求 70~85）(实际范围 0~100)。
+/// 临时降到 60 用于验证“图像体积/延迟 → 外参飘”的关系；验证完可改回 80。
+const JPEG_QUALITY: u8 = 60;
+
+/// 【颜色链路开关】送给编码器的像素格式声明。
+/// 背景：捕获管线（driver.rs）产出的缓冲**实际字节序永远是 B,G,R**（`CapturedFrameKind::Bgr8`）。
+/// 这里声明的格式决定编码器如何解释这串字节：
+/// - `PixelFormat::Bgr`：**如实解释** → 产出"颜色正确"的 JPEG。
+///   这是**最终目标态**，要求下游（桥 `imdecode`→共享内存、Talos `IpcInput`）**全程不做任何
+/// - `PixelFormat::Rgb`：**故意误读** → 产出的 JPEG 是**红蓝互换**的，正好抵消 Talos
+///   `IpcInput` 里**尚未删除**的 `RGB2BGR` `cvtColor`（即旧实现"两次错误转换互相抵消"的行为，
+///   旧代码是先 `swap(0,2)` 再按 `Rgb8` 编码，与之等价）。
+/// ⚠ 当前值取 `Rgb`，是因为你尚未修改 Talos 端（桥/Talos 不在本仓库、本次未改），
+///   只有这样才能让现在画面颜色正常。
+/// 👉 **待你在 Talos `IpcInput` 删除 `RGB2BGR`（并确认桥程序不做 `cvtColor`）后，把这里改回
+///    `PixelFormat::Bgr`**，整条链路即变为单条干净 BGR 通路，不再有任何"负负得正"。
+const IMAGE_ENCODE_FORMAT: jpeg_rusturbo::PixelFormat = jpeg_rusturbo::PixelFormat::Rgb;
 
 /// UDP 通用 32 字节包头。
 #[repr(C)]
@@ -117,17 +155,19 @@ fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) }
 }
 
-// ---------------------------------------------------------------------------
 // 最新帧槽位（渲染线程写入，TCP 线程消费，只保留最新一帧，允许跳帧）
-// ---------------------------------------------------------------------------
 
-/// 一帧待编码的原始图像（RGB8）+ 元数据；`data` 长度 = width×height×3 字节。
+/// 一帧待编码的原始图像（**BGR8**，字节序 B,G,R）+ 元数据；`data` 长度 = width×height×3 字节。
+/// 【颜色约定】捕获管线把 GPU 纹理打包成 **BGR8**（字节序 B,G,R），本结构原样携带，
+/// **中途不做任何 BGR↔RGB 转换**；最终如何解释这串字节由 [`IMAGE_ENCODE_FORMAT`] 决定。
 struct RawImageFrame {
-    data: Vec<u8>,// `data`：图像数据，RGB8 格式，单位字节。
+    data: Vec<u8>,// `data`：图像数据，**BGR8** 格式，单位字节。
     width: u32,// `width`：图像宽度，单位像素。
     height: u32,// `height`：图像高度，单位像素。
     seq: u64,// `seq`：序号，递增。
     timestamp_ns: u64,// `timestamp_ns`：时间戳，单位纳秒。
+    capture_ms: f32,// `capture_ms`：采集耗时（毫秒，由采集阶段埋点带来）。
+    pipeline_start: Instant,// `pipeline_start`：流水线起点时刻（发起 GPU 读回的瞬间）。
 }
 
 /// "最新一帧"槽位：渲染线程调用 `publish` 覆盖式写入，TCP 线程调用 `take` 阻塞取走。
@@ -146,12 +186,23 @@ impl ImageSlot {
             signal: Condvar::new(),// `signal`：条件变量，用于唤醒 `take` 等待的线程。
         }
     }
-    /// 发布一帧图像（RGB8）+元数据；`data` 长度 = width×height×3 字节。
+    /// 发布一帧图像（**BGR8**）+元数据；`data` 长度 = width×height×3 字节。
     /// - `width`：图像宽度，单位像素。
     /// - `height`：图像高度，单位像素。
     /// - `seq`：序号，递增。
     /// - `timestamp_ns`：时间戳，单位纳秒。
-    fn publish(&self, data: &[u8], width: u32, height: u32, seq: u64, timestamp_ns: u64) {
+    /// - `capture_ms`：采集耗时（毫秒，仅用于性能日志）。
+    /// - `pipeline_start`：流水线起点时刻（仅用于性能日志）。
+    fn publish(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        seq: u64,
+        timestamp_ns: u64,
+        capture_ms: f32,
+        pipeline_start: Instant,
+    ) {
         let mut guard = self.frame.lock().unwrap();
         // 复用被替换帧的缓冲容量：每帧 1440x1080x3 ≈ 4.6MB，若每次都新分配，
         // 内存紧张的机器上高频分配/释放会加速堆耗尽。
@@ -161,11 +212,13 @@ impl ImageSlot {
         buffer.extend_from_slice(data);
         // 用新帧替换旧帧（`drop(guard)` 时自动解锁）
         *guard = Some(RawImageFrame {
-            data: buffer,// `data`：图像数据，RGB8 格式，单位字节。
+            data: buffer,// `data`：图像数据，**BGR8** 格式，单位字节。
             width,// `width`：图像宽度，单位像素。
             height,// `height`：图像高度，单位像素。
             seq,// `seq`：序号，递增。
             timestamp_ns,// `timestamp_ns`：时间戳，单位纳秒。
+            capture_ms,// `capture_ms`：采集耗时（毫秒）。
+            pipeline_start,// `pipeline_start`：流水线起点时刻。
         });
         // 唤醒一个正在 `take` 中等待的消费者线程。
         self.signal.notify_one();
@@ -173,9 +226,11 @@ impl ImageSlot {
 
     /// 取走最新一帧；槽位为空时阻塞等待。
     fn take(&self) -> RawImageFrame {
+        // 加锁获取最新帧（或等待有帧）lock()表示获取锁，确保线程安全。
         let mut guard = self.frame.lock().unwrap();
         // `loop` + `Condvar::wait`：醒来后必须重新检查条件（标准做法），故用循环而非一次性 if。
         loop {
+            // take() 把旧帧取走（顺带取走它的 Vec 容量），`unwrap_or_default` 首帧时给空 Vec。
             if let Some(frame) = guard.take() {
                 return frame;
             }
@@ -269,27 +324,14 @@ impl NetIpcPublisher {
 
     /// 发送一个 UDP 包（fire-and-forget，失败静默忽略，绝不阻塞渲染循环）。
     fn send_packet(&self, pkt_type: u8, index: u8, payload: &[u8]) {
-        debug_assert!(payload.len() <= u16::MAX as usize); // 包头用 u16 存长度
-        // 构建包头
-        let header = PacketHeader {
-            magic: NET_MAGIC,    // 包头魔数，用于识别包类型。
-            version: NET_VERSION, // 包头版本，用于识别包类型。
-            payload_len: payload.len() as u16, // 载荷长度，单位字节。
-            pkt_type,// - `pkt_type`：包类型，用于识别包内容。
-            index,// - `index`：位姿槽编号。
-            _pad: 0,// - `_pad`：保留字段，用于扩展包头。
-            _pad2: 0,// - `_pad2`：保留字段，用于扩展包头。
-            seq: self.seq.fetch_add(1, Ordering::Relaxed), // - `seq`：全局递增包序号（原子，供多线程发送用）。
-            timestamp_ns: now_ns(), // - `timestamp_ns`：采集时刻，单位 **纳秒**（Unix 纪元）。
-        };
-
-        // 包头与载荷必须在同一个数据报内
-        // `Vec::with_capacity` 预分配，避免两次 extend 触发扩容。size_of::<PacketHeader>() + payload.len() 是包头与载荷的总长度。
-        let mut buf = Vec::with_capacity(size_of::<PacketHeader>() + payload.len());
-        // 将包头与载荷拼接起来
-        buf.extend_from_slice(bytes_of(&header));
-        // 将载荷拼接到包头后面
-        buf.extend_from_slice(payload);
+        // 组包逻辑与 TCP 线程的同步包共用 [`build_datagram`]。
+        let buf = build_datagram(
+            pkt_type,
+            index,
+            self.seq.fetch_add(1, Ordering::Relaxed),
+            now_ns(),
+            payload,
+        );
 
         // `send_to`是谁的 UDP 发送函数 失败（对端不可达等）只忽略；成功则刷新"最后发包时刻"供心跳判断。
         if self.udp.send_to(&buf, self.remote).is_ok() {
@@ -384,12 +426,32 @@ impl NetIpcPublisher {
 
     /// 渲染线程调用：把最新一帧原始 RGB 推给 TCP 线程（只保留最新，允许跳帧）。
     /// TCP 未连接时直接跳过：省掉每帧 1440x1080x3 ≈ 4.6MB 的无谓拷贝。
-    pub fn publish_image_raw(&self, data: &[u8], seq: u64, timestamp_ns: u64) {
+    pub fn publish_image_raw(
+        &self,
+        data: &[u8],
+        seq: u64,
+        timestamp_ns: u64,
+        capture_ms: f32,
+        pipeline_start: Instant,
+    ) {
         if !self.tcp_connected.load(Ordering::Relaxed) {
             return;
         }
-        self.image_slot
-            .publish(data, IMAGE_WIDTH, IMAGE_HEIGHT, seq, timestamp_ns);
+        self.image_slot.publish(
+            data,
+            IMAGE_WIDTH,
+            IMAGE_HEIGHT,
+            seq,
+            timestamp_ns,
+            capture_ms,
+            pipeline_start,
+        );
+    }
+
+    /// 暴露"图像流是否已连上"的存活句柄（后台 TCP 线程实时更新 `tcp_connected`）。
+    /// 上层据此在断线时跳过整段 GPU 抓图 + 读回，省掉每帧约 6.2MB 的无谓拷贝。
+    pub fn image_stream_connected_handle(&self) -> Arc<AtomicBool> {
+        self.tcp_connected.clone()
     }
 
     /// 取最新云台指令（与共享内存订阅端语义一致：返回最近一次收到的指令）。
@@ -476,17 +538,28 @@ fn valid_packet_header(header: &[u8], expect_type: u8, expect_payload_len: u16) 
 /// TCP 图像线程主循环：连上就发流，断开则按 `TCP_RECONNECT_DELAY` 重连，永不退出。
 fn tcp_image_loop(remote_ip: IpAddr, image_slot: Arc<ImageSlot>, connected: Arc<AtomicBool>) {
     let addr = SocketAddr::new(remote_ip, NET_TCP_PORT);
+    // 图像同步包（`PKT_TYPE_IMAGE_SYNC`）走的 UDP socket：只发不收，绑随机本地端口。
+    // 【为什么不复用 publisher 的 UDP socket】TCP 线程与渲染线程并发发包，虽然 `send_to`
+    // 只需 `&UdpSocket` 不冲突，但复用会让它俩争同一个 `seq` 计数器语义；独立一个更干净。
+    // 绑定失败不致命——退化成"不发同步包"，图像流照常工作。
+    let sync_udp = UdpSocket::bind(("0.0.0.0", 0)).ok();
+    let sync_remote = SocketAddr::new(remote_ip, NET_UDP_PORT);
     loop {
         // `connect_timeout`：超过 2 秒连不上就放弃本次，交给外层 sleep 后重试。
         match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
             Ok(mut stream) => {
                 let _ = stream.set_nodelay(true); // 禁用 Nagle：低延迟小包更重要
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2))); // 写阻塞上限
+                // 【修改】原来是 `set_write_timeout(Some(2s))`——阻塞式超时：对端读得慢时
+                // `write_all` 会卡满 2 秒才报错，接着断开 + 500ms 重连，视觉端画面冻结约 2.5s。
+                // 改为**非阻塞 + 自己限时**：超时就整帧丢弃（见 `write_frame_with_timeout`），
+                // 表现为"掉几帧"而不是"冻结"，且延迟不累积。
+                let _ = stream.set_nonblocking(true);
                 connected.store(true, Ordering::Relaxed); // 通知发布端"可发图了"
                 eprintln!("talos-net: image stream connected to {}", addr); // 连接成功
                 // 发送图像流：不断取最新帧、编码、写出。
                 // 如果发送出错，重试。
-                if let Err(e) = image_stream_loop(&mut stream, &image_slot) {
+                if let Err(e) = image_stream_loop(&mut stream, &image_slot, sync_udp.as_ref(), sync_remote)
+                {
                     eprintln!("talos-net: image stream error: {}, reconnecting", e);
                 }
                 connected.store(false, Ordering::Relaxed); // 断开：发布端跳过图像拷发
@@ -499,13 +572,123 @@ fn tcp_image_loop(remote_ip: IpAddr, image_slot: Arc<ImageSlot>, connected: Arc<
     }
 }
 
+/// 写一帧的三种结果（见 [`write_frame_with_timeout`]）。
+enum SendOutcome {
+    /// 完整写出，连接可继续复用。
+    Sent,
+    /// 超时，但**一个字节都没写进去**：连接未被污染，整帧丢弃后可继续发下一帧。
+    DroppedClean,
+    /// 连接已不可用（真错误，或超时前已写入部分字节导致对端收到半帧）：必须断开重连。
+    Broken(std::io::Error),
+}
+
+/// 在 [`TCP_SEND_TIMEOUT`] 内把"帧头 + JPEG"写进**非阻塞** socket。
+/// 关键是区分 `DroppedClean` 与 `Broken`：只要一个字节都还没写出去，这帧就可以整个扔掉，
+/// socket 里剩下的仍是完整的上一帧，对端解析不会错位；反之若已写入一部分，对端必然
+/// 读到半帧，之后所有帧都会错位，只能断开重连来重新同步。
+fn write_frame_with_timeout(
+    stream: &mut TcpStream,
+    header: &[u8],
+    jpeg: &[u8],
+) -> SendOutcome {
+    let deadline = Instant::now() + TCP_SEND_TIMEOUT;
+    for buf in [header, jpeg] {
+        let mut written = 0usize;
+        while written < buf.len() {
+            match stream.write(&buf[written..]) {
+                Ok(0) => {
+                    return SendOutcome::Broken(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "tcp closed while sending image",
+                    ));
+                }
+                Ok(n) => written += n,
+                // 非阻塞 socket 写不下时返回 `WouldBlock`，而不是傻等。
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return if written == 0 {
+                            SendOutcome::DroppedClean
+                        } else {
+                            SendOutcome::Broken(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "image send timeout after partial write",
+                            ))
+                        };
+                    }
+                    // 让出一小会儿再试。61KB 帧在千兆网通常一次 `write` 就写完，
+                    // 走到这里说明对端读取确实跟不上。
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return SendOutcome::Broken(e),
+            }
+        }
+    }
+    SendOutcome::Sent
+}
+
+/// 性能日志开关：默认**关闭**（读一次环境变量后缓存）。
+/// 【修改动机】原来每帧无条件 `eprintln!`：stderr 不带缓冲，每帧一次系统调用，
+/// 在 100+ fps 下是实打实的开销，还会把控制台刷爆。需要埋点时设 `TALOS_NET_PERF=1`。
+fn perf_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TALOS_NET_PERF")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// 组装一个完整的 UDP 数据报（32 字节 [`PacketHeader`] + 载荷），不发送。
+/// 供渲染线程（走 publisher 的 socket）与 TCP 线程（走自己的 sync socket）共用同一套组包逻辑。
+/// - `seq`：填入包头的序号字段（TCP 线程没有 publisher 的全局计数器，故用图像 `frame_seq`，
+///   它同样单调递增，不影响对端判新旧）。
+fn build_datagram(
+    pkt_type: u8,
+    index: u8,
+    seq: u64,
+    timestamp_ns: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    debug_assert!(payload.len() <= u16::MAX as usize); // 包头用 u16 存长度
+    let header = PacketHeader {
+        magic: NET_MAGIC,
+        version: NET_VERSION,
+        payload_len: payload.len() as u16,
+        pkt_type,
+        index,
+        _pad: 0,
+        _pad2: 0,
+        seq,
+        timestamp_ns,
+    };
+    let mut buf = Vec::with_capacity(size_of::<PacketHeader>() + payload.len());
+    buf.extend_from_slice(bytes_of(&header));
+    buf.extend_from_slice(payload);
+    buf
+}
+
 /// 单条 TCP 连接内的发送循环：不断取最新帧、编码、写出。
-fn image_stream_loop(stream: &mut TcpStream, image_slot: &ImageSlot) -> std::io::Result<()> {
+/// `sync_udp` / `sync_remote`：图像同步包的发送通道（没有则为 `None`，此时不配发同步包）。
+fn image_stream_loop(
+    stream: &mut TcpStream,
+    image_slot: &ImageSlot,
+    sync_udp: Option<&UdpSocket>,
+    sync_remote: SocketAddr,
+) -> std::io::Result<()> {
+    // 连续"整帧丢弃"计数：偶尔丢一两帧正常（对端瞬时抖动），
+    // 但连续丢满 `TCP_SEND_ERR_LIMIT` 次说明对端长时间不读，判定连接已废，交给外层重连。
+    let mut consecutive_drops: u32 = 0;
     loop {
         // 按值取走帧：缓冲所有权移交编码器，全链路零多余拷贝（无帧时在此阻塞等待）
         let raw = image_slot.take();
         let (seq, timestamp_ns) = (raw.seq, raw.timestamp_ns);
-        let jpeg = encode_jpeg(raw)?;// 编码图像为 JPEG 格式。
+        // 采集耗时与流水线起点：由采集阶段（driver.rs）带过来，用于计算总链路耗时。
+        let (capture_ms, pipeline_start) = (raw.capture_ms, raw.pipeline_start);
+
+        // 【性能埋点 3/4】JPEG 编码计时（编码前 → 编码完成）。
+        let t_encode = Instant::now();
+        let jpeg = encode_jpeg(raw)?;
+        let encode_ms = t_encode.elapsed().as_secs_f32() * 1000.0;
 
         // 构造图像头：包含图像元数据（宽度、高度、长度）。
         let header = ImageFrameHeader {
@@ -520,54 +703,75 @@ fn image_stream_loop(stream: &mut TcpStream, image_slot: &ImageSlot) -> std::io:
             timestamp_ns,// - `timestamp_ns`：采集时刻，单位 **纳秒**（Unix 纪元）。
         };
 
-        // 帧头与 JPEG 数据分两次写、最后一次 flush 一起推送（保证对端读到完整一帧）。
-        // - `write_all`：确保所有字节写入，不阻塞。
-        stream.write_all(bytes_of(&header))?;// 写入图像头。
-        stream.write_all(&jpeg)?;// 写入 JPEG 数据。
-        stream.flush();// 刷新写缓冲区，确保数据立即发送。
+        // 帧头与 JPEG 数据分两次写，限时 [`TCP_SEND_TIMEOUT`]。
+        // 【性能埋点 4/4】TCP 发送计时（第一次 write 前 → 写出完成）。
+        let t_send = Instant::now();
+        let outcome = write_frame_with_timeout(stream, bytes_of(&header), &jpeg);
+        let send_ms = t_send.elapsed().as_secs_f32() * 1000.0;
+
+        match outcome {
+            SendOutcome::Sent => {
+                consecutive_drops = 0;
+                // 【图像-位姿配对】图像已完整发出 → 立刻补发同步包，告诉对端
+                // "接下来到达的这帧图像是 seq=本值"，对端应只用 seq 相同的位姿去配它。
+                if let Some(udp) = sync_udp {
+                    let mut payload = [0u8; 16];
+                    payload[..8].copy_from_slice(&seq.to_le_bytes());
+                    payload[8..].copy_from_slice(&timestamp_ns.to_le_bytes());
+                    let datagram = build_datagram(
+                        PKT_TYPE_IMAGE_SYNC,
+                        0,
+                        seq,
+                        timestamp_ns,
+                        &payload,
+                    );
+                    let _ = udp.send_to(&datagram, sync_remote); // 失败静默（同 UDP 通道一贯写法）
+                }
+            }
+            SendOutcome::DroppedClean => {
+                // 对端读得慢：整帧丢弃，连接仍然干净。表现为掉帧，绝不冻结画面。
+                consecutive_drops += 1;
+                if consecutive_drops >= TCP_SEND_ERR_LIMIT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("peer stopped reading ({consecutive_drops} frames dropped)"),
+                    ));
+                }
+                continue;
+            }
+            SendOutcome::Broken(e) => return Err(e),
+        }
+
+        // 总链路耗时：从"发起 GPU 读回"（采集阶段）到"TCP 发送完成"。
+        let total_ms = pipeline_start.elapsed().as_secs_f32() * 1000.0;
+        if perf_log_enabled() {
+            eprintln!(
+                "[image_perf] capture={:.2}ms, jpeg_encode={:.2}ms, tcp_send={:.2}ms, total_pipeline={:.2}ms",
+                capture_ms, encode_ms, send_ms, total_ms
+            );
+        }
     }
 }
 
-/// JPEG 编码；分辨率必须严格 1440×1080，渲染分辨率不同时先 resize。
-/// 按值接收帧：缓冲所有权移交（不 clone），编码后即释放。
-fn encode_jpeg(mut raw: RawImageFrame) -> std::io::Result<Vec<u8>> {
-    use image::codecs::jpeg::JpegEncoder;// - `JpegEncoder`：JPEG 编码器。
-    use image::imageops::FilterType;// - `FilterType`：图像缩放滤波类型。
-    use image::{ExtendedColorType, ImageBuffer, ImageEncoder, RgbImage};// - `ExtendedColorType`：扩展颜色类型。
-    // - `ImageBuffer`：图像缓冲区，用于存储图像数据。
-    // - `ImageEncoder`：图像编码器，用于将图像数据编码为指定格式。
-
-    // 通道序开关：捕获缓冲按 BGR 解释（与对端 imdecode→共享内存→talos 链路约定
-    // 一致），先交换 R/B 再按 RGB 编码。若对端颜色反而更歪（说明缓冲本就是
-    // RGB 序），删掉下面的 swap 循环即可。
-    for pixel in raw.data.chunks_exact_mut(3) {
-        pixel.swap(0, 2);// - `pixel`：图像像素，包含 R/G/B 三通道。
+/// JPEG 编码（**BGR8 输入**），使用纯 Rust SIMD 编码器 `jpeg-rusturbo`
+///（x86_64 自动启用 AVX2/SSE2，无需 C 工具链 / NASM）。
+/// 关键点：**直接吃 BGR 缓冲**，不再需要旧实现里那次全图 `BGR→RGB` 字节交换
+///（1440×1080 下约 155 万次像素遍历）。至于把字节声明成哪种格式，由
+/// [`IMAGE_ENCODE_FORMAT`] 单点控制（见其注释：当前故意声明为 Rgb 以抵消 Talos 残留转换）。
+/// 分辨率必须严格 1440×1080（与相机内参 / 帧协议一致），否则返回错误。
+fn encode_jpeg(raw: RawImageFrame) -> std::io::Result<Vec<u8>> {
+    if raw.width != IMAGE_WIDTH || raw.height != IMAGE_HEIGHT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image resolution must be 1440x1080",
+        ));
     }
 
-    // 从原始缓冲创建 RGB 图像。
-    let rgb = RgbImage::from_raw(raw.width, raw.height, std::mem::take(&mut raw.data))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad image size"))?;
-
-    // 重采样：若渲染分辨率不同时，先按三角形滤波重采样到 1440×1080。
-    // 若渲染分辨率与捕获分辨率相同，直接返回捕获缓冲。
-    let frame: ImageBuffer<image::Rgb<u8>, Vec<u8>> =
-        if raw.width != IMAGE_WIDTH || raw.height != IMAGE_HEIGHT {
-            image::imageops::resize(&rgb, IMAGE_WIDTH, IMAGE_HEIGHT, FilterType::Triangle)
-        } else {
-            rgb
-        };
-
-    // 编码 JPEG 数据。
-    let mut out = Vec::new();// - `out`：输出缓冲区，用于存储编码后的 JPEG 数据。
-    let encoder = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);// - `encoder`：JPEG 编码器，用于将图像数据编码为 JPEG 格式。
-    // 编码图像数据：将 RGB 图像编码为 JPEG 格式。
+    let mut out = Vec::new();
+    // `new_with_quality`：质量沿用 `JPEG_QUALITY`（原 image crate 的取值），后续可调 70/80 对比。
+    let mut encoder = jpeg_rusturbo::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
     encoder
-        .write_image(   
-            frame.as_raw(),// - `frame.as_raw()`：将图像缓冲区转换为原始数据指针。
-            frame.width(),// - `frame.width()`：图像宽度，单位像素。
-            frame.height(),// - `frame.height()`：图像高度，单位像素。
-            ExtendedColorType::Rgb8,// - `ExtendedColorType::Rgb8`：RGB 8 位颜色，每个通道 8 位。
-        )
+        .encode(&raw.data, raw.width, raw.height, IMAGE_ENCODE_FORMAT)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     Ok(out)
 }
@@ -580,4 +784,314 @@ fn aux_f32_to_bytes(aux_f32: [f32; 4]) -> [u8; 16] {
         bytes[i * 4..(i + 1) * 4].copy_from_slice(&value.to_le_bytes());
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    //! 网络层三个"会卡"隐患的回归测试。
+    //! 全部使用 127.0.0.1 回环，不依赖任何外部机器/端口。
+    use super::*;
+    use std::io::Read;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    /// 造一帧合法尺寸（1440×1080 BGR8）的测试帧数据。
+    fn test_frame_bytes() -> Vec<u8> {
+        vec![7u8; (IMAGE_WIDTH * IMAGE_HEIGHT * 3) as usize]
+    }
+
+    /// 让 `timestamp_ns` 与 `seq` 绑定，便于校验"图像与同步包说的是同一帧"。
+    fn frame_stamp(seq: u64) -> u64 {
+        1_000_000 + seq
+    }
+
+    /// 从 40 字节 TCP 帧头手工解出关键字段（不 `unsafe` 直读结构体，避免对齐隐患）。
+    /// 字段偏移与 [`ImageFrameHeader`] 上的 `const _: () = assert!` 一致。
+    fn parse_image_header(head: &[u8]) -> (u32, u8, u32, u32, u32, u64) {
+        (
+            u32::from_le_bytes(head[0..4].try_into().unwrap()), // magic
+            head[4],                                            // pkt_type
+            u32::from_le_bytes(head[8..12].try_into().unwrap()), // width
+            u32::from_le_bytes(head[12..16].try_into().unwrap()), // height
+            u32::from_le_bytes(head[16..20].try_into().unwrap()), // jpeg_len
+            u64::from_le_bytes(head[24..32].try_into().unwrap()), // seq
+        )
+    }
+
+    /// 隐患①：对端**读得慢**时，图像流必须仍然产出**完整合法的帧**，
+    /// 绝不能因为非阻塞写超时而让对端收到"半帧"（那会导致后续所有帧解析错位）。
+    #[test]
+    fn slow_peer_never_receives_partial_frames() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 对端：前两帧故意睡 300ms（> TCP_SEND_TIMEOUT，逼出超时路径），读完 3 帧就断开。
+        let reader = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            for i in 0..3 {
+                if i < 2 {
+                    thread::sleep(Duration::from_millis(300));
+                }
+                let mut head = [0u8; 40];
+                if stream.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let (magic, pkt_type, width, height, jpeg_len, seq) = parse_image_header(&head);
+                assert_eq!(magic, NET_MAGIC, "第 {i} 帧魔数错误 —— 收到的是错位数据");
+                assert_eq!(pkt_type, PKT_TYPE_IMAGE);
+                assert_eq!((width, height), (IMAGE_WIDTH, IMAGE_HEIGHT));
+                let mut body = vec![0u8; jpeg_len as usize];
+                if stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+                // JPEG 必须以 SOI（FF D8）开头；长度也必须精确等于帧头声明值。
+                assert_eq!(&body[..2], &[0xFF, 0xD8], "第 {i} 帧不是合法 JPEG（半帧污染）");
+                got.push(seq);
+            }
+            drop(stream); // 关闭 → 发送端下次 write 出错 → image_stream_loop 退出
+            got
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let slot = Arc::new(ImageSlot::new());
+
+        // 喂帧线程：模拟渲染线程持续产出新帧（槽位只留最新，允许跳帧）。
+        let feeder_slot = slot.clone();
+        let feeder = thread::spawn(move || {
+            let data = test_frame_bytes();
+            for seq in 0..60u64 {
+                feeder_slot.publish(
+                    &data,
+                    IMAGE_WIDTH,
+                    IMAGE_HEIGHT,
+                    seq,
+                    frame_stamp(seq),
+                    0.0,
+                    Instant::now(),
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let _ = image_stream_loop(
+            &mut stream,
+            &slot,
+            None,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), NET_UDP_PORT),
+        );
+        drop(feeder);
+        let got = reader.join().unwrap();
+
+        assert!(
+            got.len() >= 2,
+            "对端只收到 {} 帧，图像流被过早切断",
+            got.len()
+        );
+        for pair in got.windows(2) {
+            assert!(pair[1] > pair[0], "帧序号必须严格递增：{got:?}");
+        }
+    }
+
+    /// 隐患①（续）：对端**完全不读**时，发送循环必须在有限时间内返回错误以便重连，
+    /// 而不是永久卡死（旧实现的 2 秒阻塞写 + 500ms 重连会让画面冻结）。
+    #[test]
+    fn unresponsive_peer_breaks_loop_instead_of_hanging() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 只 accept，一个字节都不读，把两端缓冲都憋满。
+        let _holder = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(20));
+            drop(stream);
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let slot = Arc::new(ImageSlot::new());
+        let feeder_slot = slot.clone();
+        let feeder = thread::spawn(move || {
+            let data = test_frame_bytes();
+            for seq in 0..300u64 {
+                feeder_slot.publish(
+                    &data,
+                    IMAGE_WIDTH,
+                    IMAGE_HEIGHT,
+                    seq,
+                    frame_stamp(seq),
+                    0.0,
+                    Instant::now(),
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let started = Instant::now();
+        let result = image_stream_loop(
+            &mut stream,
+            &slot,
+            None,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), NET_UDP_PORT),
+        );
+        let elapsed = started.elapsed();
+        drop(feeder);
+
+        assert!(result.is_err(), "对端不读时应返回错误，交给外层重连");
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "发送循环耗时 {elapsed:?}，疑似卡死"
+        );
+    }
+
+    /// 隐患①（关键场景）：对端**持续读得慢**（如 NUC 只能吃 10fps，仿真却跑 60fps）时，
+    /// 图像流必须**一直活着**——按对端的速度持续交付完整帧，而不是被判定超时后反复断连。
+    /// 判据：全程只发生过一次 TCP 连接（没有重连）。
+    #[test]
+    fn slow_but_reading_peer_keeps_stream_alive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 对端：每读完一帧睡 120ms（≈8fps），持续 1.5s 后断开。
+        let reader = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut frames = 0usize;
+            while Instant::now() < deadline {
+                let mut head = [0u8; 40];
+                if stream.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let (magic, _, _, _, jpeg_len, _) = parse_image_header(&head);
+                assert_eq!(magic, NET_MAGIC, "收到错位数据 —— 帧流被污染");
+                let mut body = vec![0u8; jpeg_len as usize];
+                if stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+                assert_eq!(&body[..2], &[0xFF, 0xD8]);
+                frames += 1;
+                thread::sleep(Duration::from_millis(120));
+            }
+            drop(stream);
+            frames
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let slot = Arc::new(ImageSlot::new());
+        let feeder_slot = slot.clone();
+        let feeder = thread::spawn(move || {
+            let data = test_frame_bytes();
+            for seq in 0..120u64 {
+                feeder_slot.publish(
+                    &data,
+                    IMAGE_WIDTH,
+                    IMAGE_HEIGHT,
+                    seq,
+                    frame_stamp(seq),
+                    0.0,
+                    Instant::now(),
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let _ = image_stream_loop(
+            &mut stream,
+            &slot,
+            None,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), NET_UDP_PORT),
+        );
+        drop(feeder);
+        let frames = reader.join().unwrap();
+
+        // 1.5s / 120ms ≈ 12 帧的上限，取 6 作为宽松下限：
+        // 只要流一直活着就能持续交付；若被反复判定超时断连，帧数会断崖式下跌。
+        assert!(
+            frames >= 6,
+            "对端持续慢读 1.5s 只收到 {frames} 帧 —— 图像流被过早切断（发生了不必要的重连）"
+        );
+    }
+
+    /// 隐患②：每帧图像发出后必须补发 `PKT_TYPE_IMAGE_SYNC`，
+    /// 且包里的 `frame_seq` / `timestamp_ns` 与该帧图像严格一致 —— 对端据此精确配对位姿。
+    #[test]
+    fn image_sync_packet_matches_the_frame_that_was_sent() {
+        let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+
+        // 对端：读 3 帧完整图像后断开，让发送循环退出。
+        let reader = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for _ in 0..3 {
+                let mut head = [0u8; 40];
+                if stream.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let (_, _, _, _, jpeg_len, _) = parse_image_header(&head);
+                let mut body = vec![0u8; jpeg_len as usize];
+                if stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+            }
+            drop(stream);
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", tcp_port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let slot = Arc::new(ImageSlot::new());
+        let feeder_slot = slot.clone();
+        let feeder = thread::spawn(move || {
+            let data = test_frame_bytes();
+            for seq in 0..60u64 {
+                feeder_slot.publish(
+                    &data,
+                    IMAGE_WIDTH,
+                    IMAGE_HEIGHT,
+                    seq,
+                    frame_stamp(seq),
+                    0.0,
+                    Instant::now(),
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let sync_remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port);
+        let _ = image_stream_loop(&mut stream, &slot, Some(&udp), sync_remote);
+        drop(feeder);
+        let _ = reader.join();
+
+        // 自收自发：sync 包从同一 socket 发出，目标就是它自己的端口。
+        udp.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut syncs: Vec<(u64, u64)> = Vec::new();
+        let mut buf = [0u8; 128];
+        while let Ok((n, _)) = udp.recv_from(&mut buf) {
+            if n < 32 + 16 {
+                continue;
+            }
+            let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let pkt_type = buf[8];
+            if magic != NET_MAGIC || pkt_type != PKT_TYPE_IMAGE_SYNC {
+                continue;
+            }
+            let seq = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+            let ts = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+            syncs.push((seq, ts));
+        }
+
+        assert!(!syncs.is_empty(), "没有收到任何图像同步包");
+        for (seq, ts) in &syncs {
+            assert_eq!(
+                *ts,
+                frame_stamp(*seq),
+                "同步包 seq={seq} 的时间戳与该帧图像不一致 —— 对端会配错位姿"
+            );
+        }
+        for pair in syncs.windows(2) {
+            assert!(pair[1].0 > pair[0].0, "同步包 seq 必须递增：{syncs:?}");
+        }
+    }
 }

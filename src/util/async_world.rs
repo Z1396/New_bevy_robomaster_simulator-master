@@ -1,26 +1,17 @@
 //! 一个"单任务"异步运行时：在 await 点之间，由它独占持有整个世界（[`World`]）。
-//!
 //! Bevy 的资源加载是**跨多帧**完成的，这通常会把所有依赖加载结果的代码挤进"观察者回调"里，
 //! 于是每一步顺序约束都退化成"哪个回调碰巧最后触发"。本模块把这套工作改写成一条顺直的
-//! `async fn`：
-//!
-//! ```ignore
 //! async fn load(w: AsyncWorld) {
 //!     w.spawn(WorldAssetRoot(ground), GroundRoot).await;   // 场景实例就绪时才算完成
 //!     w.spawn(WorldAssetRoot(robot), Infantry::default()).await;
 //! }
-//! ```
-//!
 //! # 工作原理
-//!
 //! 任务**从不**在 await 点之间持有 [`World`] 引用。被挂起的任务改为留下一个"作业"（*job*）——
 //! 一个装箱的 `FnOnce(&mut World)`——由独占系统 [`drive_async_world`] 代为执行，然后再轮询任务。
 //! 作业在**同一帧内**被循环处理，所以连续的 [`AsyncWorld::with_world`] 调用会背靠背地接连执行。
-//!
 //! 等待是"事件驱动"的，不是轮询。`AsyncWorld::spawn` 会挂上一个实体观察者，观察者触发
 //! [`Signal`]；触发时唤醒任务的 [`Waker`]，而唤醒是让 [`drive_async_world`] 再次轮询任务的
 //! **唯一**途径。于是从 spawn 到它对应的 `WorldInstanceReady` 之间，任务不消耗任何开销。
-//!
 //! 新手速记：这不是"多线程并行"，而是"一个可暂停、可恢复的顺序流程"（async/await 的协程模型）。
 
 use bevy::ecs::event::EntityEvent;
@@ -34,7 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering}; // 原子布尔 + 内存序
 use std::sync::{Arc, Mutex}; // 原子引用计数共享 + 互斥锁
 use std::task::{Context, Poll, Wake, Waker}; // 异步任务的四大件
 
-/// Work a suspended task wants performed on the world before it is polled again.
 /// 被挂起的任务希望"在下次轮询前"对世界做的事。
 /// - `Box<dyn FnOnce(&mut World) -> Box<dyn Any + Send> + Send>`：装箱的 trait 对象（类型已擦除），
 ///   调用一次即可，接收 `&mut World`，返回任意可跨线程的装箱值；
@@ -61,11 +51,7 @@ impl Wake for TaskWaker {
     }
 }
 
-/// A notification that completes after a fixed number of arrivals, awaited by the task.
 /// 一个"到齐固定次数后才完成"的通知，由任务 await 等待。
-///
-/// Arriving before anyone awaits is fine — the wait then completes immediately — so there is no
-/// race between an observer running and the task reaching its await point.
 /// 提前到达也没问题——之后再 await 会立即完成——所以观察者运行与任务到达 await 点之间
 /// 不存在竞态。
 pub struct Signal {
@@ -84,7 +70,6 @@ enum SignalState {
 }
 
 impl Signal {
-    /// A signal that completes after `count` arrivals. `0` is already complete.
     /// 一个需要 `count` 次到达才完成的信号。`0` 表示"已完成"。
     pub fn new(count: usize) -> Arc<Self> {
         // 用 `Arc` 包住：信号要在任务与观察者之间共享所有权（两边都能持有）。
@@ -99,7 +84,6 @@ impl Signal {
         })
     }
 
-    /// Records one arrival, waking the task on the last one. Extra arrivals are ignored.
     /// 记录一次到达；最后一次到达时唤醒任务。多余的到达会被忽略。
     pub fn arrive(&self) {
         // `lock().unwrap()`：取互斥锁；返回 MutexGuard，作用域结束自动解锁。unwrap 处理中毒。
@@ -125,7 +109,6 @@ impl Signal {
         }
     }
 
-    /// Resolves once every arrival has been recorded.
     /// 等所有到达都记录完毕后完成。
     pub async fn wait(self: Arc<Self>) {
         // `poll_fn(闭包)`：把一个返回 `Poll` 的闭包包装成 Future；闭包每次被轮询时执行。
@@ -146,11 +129,7 @@ impl Signal {
     }
 }
 
-/// The rendezvous between a suspended task and [`drive_async_world`].
 /// 挂起任务与 [`drive_async_world`] 之间的"交接点"。
-///
-/// At most one job and one result are outstanding, because a task is a single chain of awaits and
-/// can only be blocked on one thing.
 /// 最多只有一个作业与一个结果在途，因为任务是一条单链的等待序列，同一时刻只可能卡在一件事上。
 #[derive(Default)]
 struct TaskChannel {
@@ -159,7 +138,6 @@ struct TaskChannel {
     result: Mutex<Option<Box<dyn Any + Send>>>,//世界作业结果
 }
 
-/// Handle passed to an async task, granting deferred access to the world.
 /// 交给异步任务的句柄：用它来"延迟地"访问世界。
 #[derive(Clone)]
 pub struct AsyncWorld {
@@ -168,12 +146,7 @@ pub struct AsyncWorld {
 }
 
 impl AsyncWorld {
-    /// Spawns a world asset root and resolves once its instance has finished spawning.
     /// 生成一个世界资源根，并在其实例生成完毕后完成等待。
-    ///
-    /// Taking the [`WorldAssetRoot`] separately from the rest of the bundle is what makes the wait
-    /// safe: an entity that never loads a world would never become ready, and this signature makes
-    /// that unrepresentable.
     /// 把 [`WorldAssetRoot`] 单独于其余组件之外传参，是让等待"可证明安全"的关键：
     /// 一个从不加载世界的实体永远不会就绪，而这个签名让"忘记传根组件"变得不可能表达。
     pub async fn spawn(&self, root: WorldAssetRoot, extra: impl Bundle) -> Entity {
@@ -181,10 +154,7 @@ impl AsyncWorld {
             .await
     }
 
-    /// Spawns `bundle` and resolves when `E` is first triggered on the new entity.
     /// 生成 `bundle`，并在新实体上首次触发事件 `E` 时完成等待。
-    ///
-    /// The observer is attached in the same world job as the spawn, so the event cannot be missed.
     /// 观察者与生成放在**同一个世界作业**里，因此事件不可能被错过。
     pub async fn spawn_observing<E: EntityEvent>(&self, bundle: impl Bundle) -> Entity {
         let ready = Signal::new(1);
@@ -205,11 +175,7 @@ impl AsyncWorld {
         entity
     }
 
-    /// Resolves once `E` has been triggered on every entity `select` returns.
     /// 当 `select` 返回的**每个**实体都触发了事件 `E` 后完成。
-    ///
-    /// Selection and observation share one world job, so no entity can fire its event in between.
-    /// Selecting nothing resolves immediately.
     /// 选取与监听共用同一个世界作业，所以没有实体能在两者之间抢先触发事件。
     /// 什么都没选到时立即完成。
     pub async fn observe_all<E, S>(&self, select: S)
@@ -233,12 +199,7 @@ impl AsyncWorld {
         done.wait().await;
     }
 
-    /// Runs a one-shot system with `input` and resolves to its output.
     /// 用 `input` 跑一个一次性系统，并完成为它的输出。
-    ///
-    /// Lets setup that was written as an observer stay a normal Bevy system — queries, `Commands`
-    /// and all — while being called at an explicit point in the sequence instead of whenever an
-    /// event happens to fire. Deferred commands are applied before this resolves.
     /// 让"本来写成观察者的初始化逻辑"能保持成普通 Bevy 系统——查询、`Commands` 一应俱全——
     /// 却在序列中一个明确的点被调用，而不是"等某个事件碰巧触发"。完成前会先应用延迟命令。
     pub async fn run<I, O, M, S>(&self, system: S, input: I) -> O
@@ -256,10 +217,7 @@ impl AsyncWorld {
         .await
     }
 
-    /// Runs `job` on the world and resolves to its return value.
     /// 在世界中运行 `job`，并完成为它的返回值。
-    ///
-    /// Resolves within the same frame: the driver serves the job and immediately polls again.
     /// 结果**在同一帧内**就绪：驱动器执行该作业后会立刻再轮询一次。
     pub async fn with_world<T, F>(&self, job: F) -> T
     where
@@ -294,11 +252,8 @@ impl AsyncWorld {
     }
 }
 
-/// Records a single arrival on `signal` the first time `E` fires on `entity`.
 /// 记录 `signal` 的一次到达——仅在 `E` 首次在 `entity` 上触发时。
-///
 /// Events like asset reloads can fire more than once; the latch keeps a repeat from consuming
-/// another entity's arrival.
 /// 像资源重载这类事件可能触发多次；这个"latch"（一次性闩锁）防止重复触发多消耗掉别的实体的配额。
 fn observe_once<E: EntityEvent>(world: &mut World, entity: Entity, signal: Arc<Signal>) {
     // 每个实体一个原子闩锁：只有第一次触发会真正 `arrive`。
@@ -324,7 +279,6 @@ pub struct AsyncWorldTask {
 }
 
 impl AsyncWorldTask {
-    /// Builds a task from a function that receives the world handle.
     /// 用一个"接收世界句柄的函数"构造任务。
     pub fn new<F, Fut>(task: F) -> Self
     where
@@ -339,7 +293,6 @@ impl AsyncWorldTask {
 
         Self {
             future,
-            // Start woken: the task has not been polled even once yet.
             // 起始即"已唤醒"：任务还一次都没被轮询过，必须让驱动器先跑一轮。
             waker: Arc::new(TaskWaker {
                 woken: AtomicBool::new(true),
@@ -350,7 +303,6 @@ impl AsyncWorldTask {
 }
 
 /// 轮询任务并代为执行它的世界作业，直到它卡在某个 [`Signal`] 上或运行结束。
-///
 /// 任务完成后会移除 [`AsyncWorldTask`] 资源，这也让本系统此后不再运行。
 pub fn drive_async_world(world: &mut World) {
     // `remove_resource` 把任务从世界取出（独占所有权）；不存在就直接返回。
@@ -374,7 +326,6 @@ pub fn drive_async_world(world: &mut World) {
             return;
         }
 
-        // Serving a job re-wakes the task, so the loop continues without waiting for a frame.
         // 执行一个作业会再次唤醒任务，所以循环能不用等下一帧就继续。
         let Some(job) = task.channel.job.lock().unwrap().take() else {
             break;
@@ -440,7 +391,6 @@ mod tests {
         drive_async_world(&mut world);
         assert_eq!(world.resource::<Steps>().0, vec!["before"]);
 
-        // Not woken: polling again must not advance the task.
         // 未被唤醒：再次轮询不得推进任务。
         drive_async_world(&mut world);
         assert_eq!(world.resource::<Steps>().0, vec!["before"]);
@@ -482,7 +432,6 @@ mod tests {
         drive_async_world(&mut world);
         assert_eq!(world.resource::<Steps>().0, vec!["all arrived"]);
 
-        // Late arrivals must not panic or resurrect the signal.
         // 迟到的到达不得 panic，也不能"复活"信号。
         signal.arrive();
     }

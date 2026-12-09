@@ -1,8 +1,7 @@
 //! 子弹与飞镖：发射、空气阻力、到期清理。
-//!
-//! 调度阶段：`setup_projectile` 在 Startup；`projectile_launch` / `dart_launch` 在
+//! 调度阶段：`setup_projectile` 在 Startup；`projectile_launch` 在
 //! PostUpdate（需在 Transform 传播之后取炮口最新位姿）；`projectile_aerodynamics`
-//! 在 FixedUpdate（固定步长；且 `main.rs` 已设空气阻力默认关闭）。
+//! 在 FixedUpdate（固定步长）。
 
 use avian3d::prelude::*; // 引入 avian3d 组件库，用于 3D 物理模拟。
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest}; // 引入游戏pad 组件，用于控制震动反馈。
@@ -11,9 +10,8 @@ use core::{f32::consts::PI, time::Duration}; // 引入核心库，用于数学�
 
 // 引入自定义组件：
 use crate::components::{
-    Controlled, DartLaunch, DartProjectile, DartSetting, GameLayer, Infantry, InfantryChassis,
-    InfantryGimbal, InfantryLaunchOffset, ProjectileCooldown, ProjectileLifetime,
-    ProjectileSetting,
+    Controlled, GameLayer, Infantry, InfantryChassis, InfantryGimbal, InfantryLaunchOffset,
+    ProjectileCooldown, ProjectileLifetime, ProjectileSetting,
 };
 use crate::config::SimulationConfig;// 引入仿真配置资源，用于获取直径、速度等参数。
 use crate::robomaster::prelude::Projectile;// 引入机器人组件，用于获取弹丸参数。
@@ -24,9 +22,8 @@ use crate::systems::{ControllerState, request_controller_rumble};// 引入控制
 pub fn setup_projectile(
     mut commands: Commands,// 命令组件，用于创建实体、组件等。
     config: Res<SimulationConfig>,// 仿真配置资源，用于获取直径、速度等参数。
-    asset_server: Res<AssetServer>,// 资产服务器，用于加载 glTF 资产。
-    mut meshes: ResMut<Assets<Mesh>>,// 网格资产，用于存储子弹网格飞镖网格。
-    mut materials: ResMut<Assets<StandardMaterial>>,// 材质资产，用于存储子弹材质飞镖材质。
+    mut meshes: ResMut<Assets<Mesh>>,// 网格资产，用于存储子弹网格。
+    mut materials: ResMut<Assets<StandardMaterial>>,// 材质资产，用于存储子弹材质。
 ) {
     // 子弹用球体网格：半径 = 直径 / 2（config 里直径单位米，17mm 弹丸）。
     commands.insert_resource(ProjectileSetting(
@@ -39,11 +36,70 @@ pub fn setup_projectile(
             ..default()
         }),
     ));
-    // 飞镖是独立 glTF 世界，这里只加载资产句柄，发射时再 spawn。
-    commands.insert_resource(DartSetting(
-        // GltfAssetLabel 用于指定 glTF 资产的场景索引（0 表示第一个场景）。
-        asset_server.load(GltfAssetLabel::Scene(0).from_asset("DART.glb")),
+}
+
+/// 延迟出膛队列：开火触发后不立即生成弹丸，等 `projectile.launch_delay` 后再出膛。
+/// 出膛时会重新读取当前枪口位姿，更接近“命令→出弹”的物理延迟。
+#[derive(Resource, Default)]
+pub struct ProjectileLaunchQueue(pub Vec<Timer>);
+
+/// 生成一颗普通子弹：从炮口沿视线方向射出（立即出膛/延迟出膛共用）。
+fn spawn_projectile(
+    commands: &mut Commands,        // 命令组件，用于创建实体、组件等。
+    config: &SimulationConfig,      // 仿真配置资源，用于获取直径、速度等参数。
+    setting: &ProjectileSetting,    // 子弹网格材质设置，用于创建子弹实体。
+    infantry: (&Transform, &LinearVelocity, &AngularVelocity), // 车身位姿、速度、角速度，用于计算子弹出膛速度。
+    gimbal: &GlobalTransform, // 陀螺仪位姿，用于计算子弹出膛方向。
+    launch_offset: &Transform, // 发射点位姿，用于计算子弹出膛方向。
+    controller: Option<&ControllerState>, // 控制器状态组件，用于获取玩家输入。
+    rumble_requests: &mut MessageWriter<GamepadRumbleRequest>, // 震动反馈请求组件，用于发送震动反馈。
+   ) {
+    // 弹道方向复用第一人称相机的旋转合成，保证“准星指哪打哪”。
+    let direction = (gimbal.rotation() * launch_offset.rotation
+        * Quat::from_euler(EulerRot::ZYX, 0.0, 0.0, PI / 2.0))
+        .mul_vec3(Vec3::NEG_Z)
+        .normalize_or_zero();
+    if direction == Vec3::ZERO {
+        return;
+    }
+
+    // 出膛速度 = 车身当前速度 + 视线方向 × 弹速。
+    let vel = infantry.1 .0 + direction * config.projectile.speed;
+
+    commands.spawn((
+        RigidBody::Dynamic,    // 动态刚体，用于模拟子弹飞行。
+        Collider::sphere(config.projectile.diameter / 2.0), // 球体碰撞器，用于检测子弹碰撞。
+        Mass(config.projectile.mass), // 子弹质量，用于模拟物理效果。
+        Friction::new(config.projectile.friction), // 摑擦系数，用于模拟子弹与环境的摩擦。
+        Restitution::new(0.3), // 弹性系数，用于模拟子弹与环境的碰撞。
+        LinearDamping(config.projectile.linear_damping), // 线性阻尼系数，用于模拟子弹飞行中的阻力。
+        GameLayer::projectile_collision_layers(true), // 子弹碰撞层，用于检测子弹与其他实体的碰撞。
+        Mesh3d(setting.0.clone()), // 子弹网格，用于渲染子弹。
+        MeshMaterial3d(setting.1.clone()), // 子弹材质，用于渲染子弹。
+        LinearVelocity(vel), // 子弹线速度，用于模拟子弹飞行速度。
+        AngularVelocity(infantry.2 .0), // 子弹角速度，用于模拟物理效果。
+        // 子弹初始位姿，根据车身位姿、陀螺仪位姿、发射点位姿计算。
+        Transform::IDENTITY.with_translation(
+            infantry.0.translation + (gimbal.rotation() * launch_offset.translation),
+        ), // 子弹初始位姿，根据车身位姿、陀螺仪位姿、发射点位姿计算。
+        ProjectileLifetime(Timer::from_seconds(
+            config.projectile.lifetime,
+            TimerMode::Once,
+        )),
+        Projectile,
     ));
+
+    // 生成子弹后，发送震动反馈。
+    // 震动反馈：模拟子弹出膛时的物理效果，如枪声、子弹飞行等。
+    request_controller_rumble(
+        controller,   // 控制器状态组件，用于获取玩家输入。
+        rumble_requests, // 震动反馈请求组件，用于发送震动反馈。
+        GamepadRumbleIntensity {
+            strong_motor: 0.45, // 强震动强度，用于模拟枪声。
+            weak_motor: 0.2, // 轻震动强度，用于模拟子弹飞行。
+        },
+        Duration::from_millis(80), // 震动持续时间，用于模拟子弹飞行。
+    );
 }
 
 /// 本机开火：受冷却限制，从炮口沿视线方向生成一颗子弹（PostUpdate）。
@@ -59,6 +115,8 @@ pub fn projectile_launch(
     // `MessageWriter<T>`：向"消息管道"写入待处理消息（消息 vs 事件的差别见 controller.rs 说明）。
     mut rumble_requests: MessageWriter<GamepadRumbleRequest>,// 震动反馈请求组件，用于发送震动反馈。
     setting: Res<ProjectileSetting>,// 子弹设置组件，用于获取弹丸参数。
+    // 延迟出膛队列：launch_delay>0 时先入队，由 projectile_launch_dispatch 出膛。
+    mut launch_queue: ResMut<ProjectileLaunchQueue>,
     // `Single<T>`：获取单个实体的组件（如炮口、云台、发射点）。
     // `With<T>`：筛选有该组件的实体。
     // `Without<T>`：筛选没有该组件的实体。
@@ -86,64 +144,96 @@ pub fn projectile_launch(
     }
     cooldown.reset();// 重置冷却计时器，准备下一次开火。
 
-    // 增加发射次数统计。
-    stats.increase_launch();
-    // 【修改】弹道方向复用第一人称相机（systems/camera.rs Robot 模式）的旋转合成，
-    // 取变换后的局部 -Z。原实现取局部 +Y，与相机视线（同一合成变换下的 -Z）垂直，
-    // 云台水平时子弹恒上扬形成抛物线，准星指哪打不哪。
-    // Rz(90°) 是 Bevy 相机朝向修正，与 camera.rs 保持完全一致（数学上它不改变 -Z 方向）。
-    let direction = (gimbal.0.rotation() * launch_offset.rotation
-        * Quat::from_euler(EulerRot::ZYX, 0.0, 0.0, PI / 2.0))
-    .mul_vec3(Vec3::NEG_Z)
-    .normalize_or_zero();
-    if direction == Vec3::ZERO {
+    // 配置了发射延迟：只记录“已触发”，真正出膛在 dispatch 中进行。
+    if config.projectile.launch_delay > 0.0 {
+        launch_queue.0.push(Timer::from_seconds(
+            config.projectile.launch_delay,
+            TimerMode::Once,
+        ));
         return;
     }
-    // 出膛速度 = 车身当前速度 + 视线方向 × 弹速（config.projectile.speed，单位 m/s）——
-    // 加上车速是为了让"运动中射击"更符合物理直觉。
-    let vel = infantry.1.0 + direction * config.projectile.speed;
-    // 创建子弹实体。
-    commands.spawn((
-        RigidBody::Dynamic, // 动态刚体：受重力/力影响
-        Collider::sphere(config.projectile.diameter / 2.0),
-        Mass(config.projectile.mass), // 质量 kg
-        Friction::new(config.projectile.friction),
-        Restitution::new(0.3), // 弹性（打墙会弹一下）
-        LinearDamping(config.projectile.linear_damping),
-        // 本机子弹的碰撞层：只打敌方装甲与环境。
-        GameLayer::projectile_collision_layers(true),
-        Mesh3d(setting.0.clone()),
-        MeshMaterial3d(setting.1.clone()),
-        LinearVelocity(vel),         // 线速度 m/s
-        AngularVelocity(infantry.2.0), // 继承车身角速度，子弹出膛带一点旋转
-        // 出膛位置 = 车世界位置 + (云台世界旋转 × 炮口相对偏移)。
-        Transform::IDENTITY.with_translation(
-            infantry.0.translation + (gimbal.0.rotation() * launch_offset.translation),
-        ),
-        // 寿命计时器：到期由 cleanup_projectiles 销毁。
-        ProjectileLifetime(Timer::from_seconds(
-            config.projectile.lifetime,
-            TimerMode::Once,
-        )),
-        Projectile,
-    ));
-    // 手柄震动反馈：强/弱马达强度 + 持续时间（80ms）。
-    request_controller_rumble(
+
+    // 无延迟：立即出膛。
+    stats.increase_launch();
+    spawn_projectile(
+        &mut commands,
+        &config,
+        &setting,
+        infantry.into_inner(),
+        gimbal.0,
+        launch_offset.into_inner(),
         controller.as_deref(),
         &mut rumble_requests,
-        GamepadRumbleIntensity {
-            strong_motor: 0.45,
-            weak_motor: 0.2,
-        },
-        Duration::from_millis(80),
     );
+}
+
+/// 延迟出膛调度：到点后重新读取当前枪口位姿并生成弹丸（FixedUpdate）。
+pub fn projectile_launch_dispatch(
+    time: Res<Time>,     // 时间资源，用于获取当前时间。                                        
+    config: Res<SimulationConfig>,// 仿真配置资源，用于获取直径、速度等参数。   
+    mut launch_queue: ResMut<ProjectileLaunchQueue>,// 延迟出膛队列，用于存储 launch_delay>0 的弹丸。
+    mut stats: ResMut<ProjectileStatistics>,// 子弹统计组件，用于记录弹丸飞行时间。
+    mut commands: Commands,// 命令组件，用于创建实体、组件等。
+    controller: Option<Res<ControllerState>>,// 控制器状态组件，用于获取玩家输入。
+    mut rumble_requests: MessageWriter<GamepadRumbleRequest>,// 震动反馈请求组件，用于发送震动反馈。
+    setting: Res<ProjectileSetting>,// 子弹设置组件，用于获取弹丸参数。
+    infantry: Single<
+        (&Transform, &LinearVelocity, &AngularVelocity),     // 机器人实体的变换组件，用于获取位置、旋转、缩放。
+        // `LinearVelocity`：获取实体的线速度组件，用于获取速度。
+        // `AngularVelocity`：获取实体的角速度组件，用于获取旋转速度。
+        (With<Infantry>, With<Controlled>),
+    >,
+    gimbal: Single<
+        (&GlobalTransform, &InfantryGimbal),     // 云台实体的全局变换组件，用于获取全局位置、旋转、缩放。
+        
+        (With<Controlled>, Without<InfantryChassis>),// `InfantryGimbal`：筛选云台实体。与 controlled组件配合使用，确保云台实体被控制。
+    >,
+    launch_offset: Single<&Transform, (With<Controlled>, With<InfantryLaunchOffset>)>,
+) {
+    // 没有弹丸需要出膛，直接返回。
+    if launch_queue.0.is_empty() {
+        return;
+    }
+
+    // 先把查询结果取成本地引用，避免在循环里移动 `Single`。
+    let infantry = infantry.into_inner();
+    let gimbal = gimbal.0;
+    let launch_offset = launch_offset.into_inner();
+
+    // 到点的定时器本帧出膛；未到点的留到下一帧。
+    let mut remaining: Vec<Timer> = Vec::with_capacity(launch_queue.0.len());
+    // 遍历延迟出膛队列，更新定时器。
+    for mut timer in launch_queue.0.drain(..) {
+        // 更新定时器。
+        timer.tick(time.delta());
+        // 如果定时器到点，生成弹丸。
+        if timer.is_finished() {
+            // increase_launch：增加出膛次数统计。
+            stats.increase_launch();
+            // 生成弹丸。
+            spawn_projectile(
+                &mut commands,
+                &config,                // 仿真配置组件，用于获取弹丸参数。
+                &setting,                // 子弹设置组件，用于获取弹丸参数。
+                infantry,                // 机器人实体的变换组件，用于获取位置、旋转、缩放。
+                gimbal,                // 云台实体的全局变换组件，用于获取全局位置、旋转、缩放。
+                launch_offset,                // 发射点实体的变换组件，用于获取位置、旋转、缩放。
+                controller.as_deref(),                // 控制器状态组件，用于获取玩家输入。
+                &mut rumble_requests,                // 震动反馈请求组件，用于发送震动反馈。
+            );
+        } else {
+            // 未到点，留到下一帧。
+            // `remaining`：存储所有未到点的定时器，用于下一次更新。
+            remaining.push(timer);
+        }
+    }
+    launch_queue.0 = remaining; // 更新延迟出膛队列，保留未到点的定时器。
 }
 
 /// 空气阻力（FixedUpdate）：按 v² 的阻力公式施力，让弹道逐渐下坠。
 pub fn projectile_aerodynamics(
     config: Res<SimulationConfig>, // 模拟配置组件，用于获取弹丸参数。
-    // `Without<DartProjectile>`：飞镖不参与空气阻力（dart_launch 未对其施加任何气动力）。
-    mut projectiles: Query<Forces, (With<Projectile>, Without<DartProjectile>)>,
+    mut projectiles: Query<Forces, With<Projectile>>,
 ) {
     // 获取空气阻力参数。
     let aero = &config.projectile.aerodynamics;
@@ -181,91 +271,6 @@ pub fn projectile_aerodynamics(
         // `apply_force`：将力应用到刚体上，单位 kg·m/s²。
         forces.apply_force(-k * speed * v_rel);
     }
-}
-
-/// 飞镖发射：从 `DART_LAUNCH_DIRECTION` 节点沿其朝向射出一支飞镖（PostUpdate）。
-pub fn dart_launch(
-    mut commands: Commands, // 命令组件，用于创建实体。
-    config: Res<SimulationConfig>, // 模拟配置组件，用于获取弹丸参数。
-    mut stats: ResMut<ProjectileStatistics>, // 弹丸统计组件，用于记录发射次数。        
-    controller: Option<Res<ControllerState>>, // 手柄状态组件，用于获取手柄输入。
-    mut rumble_requests: MessageWriter<GamepadRumbleRequest>, // 手柄震动请求组件，用于发送震动反馈。   
-    setting: Res<DartSetting>, // 飞镖设置组件，用于获取飞镖参数。
-       // 发射位（可能不存在：地面资产缺失时 setup_dart_launch 会告警）。   
-    launchers: Query<&GlobalTransform, With<DartLaunch>>, // 发射位实体的全局变换组件，用于获取全局位置、旋转、缩放。
-   ) {
-    // 常量集中在此，单位见注释：飞镖向前方向、模型自身朝向、速度、质量、碰撞体尺寸、出膛偏移。
-    const DART_FORWARD: Vec3 = Vec3::Y; // 发射位节点的"前"方向
-    const DART_MODEL_FORWARD: Vec3 = Vec3::NEG_Y; // 模型自身的前向（与发射方向相反，需旋正）
-    const DART_SPEED_MPS: f32 = 17.0; // m/s
-    const DART_MASS_KG: f32 = 0.25; // kg
-    const DART_COLLIDER_RADIUS_M: f32 = 0.001; // m
-    const DART_COLLIDER_LENGTH_M: f32 = 0.001; // m
-    const DART_SPAWN_OFFSET_M: f32 = 0.00; // m（出膛前移量）
-
-    // 获取发射位实体的全局变换组件，用于获取全局位置、旋转、缩放。
-    // `single()`：要求恰好 1 个发射位实体；0 个或多个时返回 Err，由下面的 let-else 优雅退出（不 panic）。
-    let Ok(launcher) = launchers.single() else {
-        return; // 0 个或多个发射位都放弃发射
-    };
-
-    // 计算发射方向：发射位旋转 × 发射方向。
-    let direction = launcher
-        .rotation()
-        .mul_vec3(DART_FORWARD)
-        .normalize_or_zero();
-    if direction == Vec3::ZERO {
-        return;
-    }
-
-    // 记录发射次数。
-    stats.increase_launch();
-
-    // 出膛位姿：位置前移 DART_SPAWN_OFFSET_M；朝向先按发射方向，再旋正模型自身朝向。
-    let transform =
-        Transform::from_translation(launcher.translation() + direction * DART_SPAWN_OFFSET_M)
-            .with_rotation(
-                launcher.rotation() * Quat::from_rotation_arc(DART_MODEL_FORWARD, DART_FORWARD),
-            );
-    // 飞镖形状不规则，用体素化碰撞体（边长 0.005 m）；碰撞层同本机子弹。
-    let voxel = |size| {
-        ColliderConstructorHierarchy::new(ColliderConstructor::VoxelizedTrimeshFromMesh {
-            voxel_size: size,
-            fill_mode: FillMode::FloodFill {
-                detect_cavities: true,
-            },
-        })
-        .with_default_layers(GameLayer::projectile_collision_layers(true))
-    };
-    // 创建飞镖实体。
-    commands.spawn((
-        RigidBody::Dynamic,
-        voxel(0.005),
-        Mass(DART_MASS_KG),
-        Friction::new(config.projectile.friction),
-        Restitution::new(0.55), // 飞镖弹性较高
-        LinearDamping(config.projectile.linear_damping),
-        GameLayer::projectile_collision_layers(true),
-        WorldAssetRoot(setting.0.clone()), // 飞镖是一个完整 glTF 世界
-        transform,
-        LinearVelocity(direction * DART_SPEED_MPS),
-        ProjectileLifetime(Timer::from_seconds(
-            config.projectile.lifetime,
-            TimerMode::Once,
-        )),
-        Projectile,
-        DartProjectile, // 额外标记，把它与普通子弹区分（见 projectile_aerodynamics 的过滤）
-    ));
-    // 飞镖震动更强烈、更持久（140ms）。
-    request_controller_rumble(
-        controller.as_deref(),
-        &mut rumble_requests,
-        GamepadRumbleIntensity {
-            strong_motor: 0.65,
-            weak_motor: 0.35,
-        },
-        Duration::from_millis(140),
-    );
 }
 
 /// 帧末清理：巡检所有子弹/飞镖的寿命计时器，到期的 despawn（Cleanup 阶段）。

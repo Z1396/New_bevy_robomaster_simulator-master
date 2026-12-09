@@ -1,5 +1,4 @@
 //! 共享内存发布端（生产者侧 API）——把仿真数据写进共享内存，供视觉程序读取。
-//!
 //! 【教学】本文件是"发布/订阅"模型的**发布端**：
 //! - 大数据（位姿/图像）走三缓冲（`TripleBufferProducer`），写入互不阻塞、读者拿最新；
 //! - 简单数据（相机内参、底盘观测、真值、运行状态）直接整块覆盖写对应字段——
@@ -61,7 +60,7 @@ impl ShmPublisher {
         })
     }
 
-    /// 发布一帧图像（不做同步握手，直接覆盖——可能跳帧）。`data` 必须是 `IMAGE_SIZE` 字节的 RGB8。
+    /// 发布一帧图像（不做同步握手，直接覆盖——可能跳帧）。`data` 必须是 `IMAGE_SIZE` 字节的 **BGR8**。
     pub fn publish_image(&mut self, data: &[u8], seq: u64, timestamp_ns: u64) {
         self.publish_image_with(data, seq, timestamp_ns, |_| {});
     }
@@ -70,7 +69,7 @@ impl ShmPublisher {
     /// `before_commit` 在像素拷完、元数据提交前调用——让调用方把"配套数据"（如位姿）一起提交。
     pub fn publish_image_with<F>(
         &mut self,  
-        data: &[u8],     // 图像像素数据，必须是 `IMAGE_SIZE` 字节的 RGB8。
+        data: &[u8],     // 图像像素数据，必须是 `IMAGE_SIZE` 字节的 **BGR8**（OpenCV 原生顺序）。
         seq: u64,        // 帧号，用于判断是否跳帧。
         timestamp_ns: u64,// 采集时刻，单位纳秒。
         before_commit: F,// 图像发布前调用，用于提交配套数据（如位姿）。
@@ -90,8 +89,6 @@ impl ShmPublisher {
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, IMAGE_SIZE);
         }
 
-        // Publish data associated with this image only after the expensive pixel copy. The image
-        // metadata below is the commit marker observed by consumers.
         // 先拷完昂贵的像素，再调用回调提交配套数据，最后才写图像元数据（读者以此判定"可见"）。
         before_commit(self);
 
@@ -110,8 +107,8 @@ impl ShmPublisher {
             slot.width = IMAGE_WIDTH; // 图像宽度，单位像素。
             slot.height = IMAGE_HEIGHT;// 图像高度，单位像素。
             slot.buffer_id = buffer_id; // 告知读者像素在池中哪一块
-            // `format`：图像格式，固定值 `0`（RGB8）。
-            slot.format = 0; // 0 = RGB8
+            // `format`：图像格式，固定值 `0`（**BGR8**）。
+            slot.format = 0; // 0 = BGR8
             producer.publish();
         }
     }
@@ -122,7 +119,7 @@ impl ShmPublisher {
     #[must_use]
     pub fn try_publish_synchronized_image<F>(
         &mut self,  
-        data: &[u8],     // 图像像素数据，必须是 `IMAGE_SIZE` 字节的 RGB8。
+        data: &[u8],     // 图像像素数据，必须是 `IMAGE_SIZE` 字节的 **BGR8**（OpenCV 原生顺序）。
         seq: u64,        // 帧号，用于判断是否跳帧。
         timestamp_ns: u64,// 采集时刻，单位纳秒。
         before_commit: F,// 图像发布前调用，用于提交配套数据（如位姿）。
@@ -130,8 +127,6 @@ impl ShmPublisher {
     where
         F: FnOnce(&mut Self),
     {
-        // Never publish an older async readback, and never overwrite one half of an image/pose
-        // bundle while the consumer is between the two triple buffers.
         // 两个拒绝条件：① 帧号回退（异步回读可能乱序）→ 丢弃旧帧；
         // ② 上一组图像/位姿尚未被读者取走 → 若此刻覆盖，读者可能读到"新图配旧位姿"。
         if self
@@ -153,8 +148,6 @@ impl ShmPublisher {
             let meta = self.meta_region.as_ref::<ShmMetaRegion>();
             // FLAG_NEW 为 0 表示读者已把该槽取走（见 triple_buffer.rs 的 CAS）。
             let image_consumed = meta.image.state.load(Ordering::Acquire) & FLAG_NEW == 0;
-            // Gimbal, odom, muzzle and camera are consumed with each image. Slot 4 is the legacy
-            // chassis-observation channel and is intentionally not part of this handshake.
             // 只检查前 5 槽中的 0..=Camera（即 Gimbal/Odom/Muzzle/Camera）；
             // `..=PoseIndex::Camera as usize` 是"含右端点"的切片区间。
             let poses_consumed = meta.poses[..=PoseIndex::Camera as usize]
@@ -267,10 +260,8 @@ impl ShmPublisher {
     }
 
     /// 初始化 TripleBuffer 到正确的初始状态
-    ///
     /// ShmRegion::create() 使用零填充，会破坏 TripleBuffer 的正确初始状态。
     /// 必须手动重新初始化。
-    ///
     /// 正确初始状态:
     /// - state = 1 (ready slot 是 1, 无 FLAG_NEW)
     /// - write_idx = 0 (生产者写入 slot 0)
@@ -290,13 +281,11 @@ fn aux_f32_to_bytes(aux_f32: [f32; 4]) -> [u8; 16] {
     bytes
 }
 
-/// Trait for initializing triple buffer state
 /// 三种三缓冲的初态完全一致，用一个小 trait 统一初始化入口（多态：调用方无需区分类型）。
 trait TripleBufferInit {
     fn init_state(&mut self);
 }
 
-/// 初始化图像三缓冲
 impl TripleBufferInit for ImageTripleBuffer {
     fn init_state(&mut self) {
         // state=1：就绪槽为 1 且无 FLAG_NEW；write_idx=0 可写；read_idx=2 已读。
@@ -306,7 +295,6 @@ impl TripleBufferInit for ImageTripleBuffer {
     }
 }
 
-/// 初始化位姿三缓冲
 impl TripleBufferInit for PoseTripleBuffer {
     fn init_state(&mut self) {
         self.state.store(1, Ordering::Relaxed);
@@ -315,7 +303,6 @@ impl TripleBufferInit for PoseTripleBuffer {
     }
 }
 
-/// 初始化云台三缓冲
 impl TripleBufferInit for GimbalTripleBuffer {
     fn init_state(&mut self) {
         self.state.store(1, Ordering::Relaxed);

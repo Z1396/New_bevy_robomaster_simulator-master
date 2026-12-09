@@ -1,10 +1,8 @@
 //! 消息二进制布局契约（跨进程 / 跨语言的 ABI）。
-//!
 //! 【本文件是做什么的】仿真器（Rust）与视觉程序/桥（C++）通过共享内存或网络交换**裸字节**，
 //! 双方必须对"每个消息在内存里长什么样"完全一致。本文件用 `#[repr(C)]` 结构体把这份契约
 //! 固化下来，并用编译期断言（`const _: () = assert!(...)`）锁死大小与关键字段偏移——
 //! 一旦有人改了字段顺序/类型导致布局变化，**编译就会失败**，避免运行期才爆诡异错位。
-//!
 //! 【关键约定】
 //! - `#[repr(C)]`：按 C 语言规则排布字段（顺序固定、按对齐补 padding），禁止编译器重排。
 //! - `align(N)`：指定结构体对齐字节数（常见 32/64 = 缓存行大小），让热点字段不跨缓存行。
@@ -16,6 +14,7 @@
 use std::sync::atomic::AtomicU8;
 
 // 图像分辨率约定：所有图像消息都按此尺寸，逐像素 RGB（3 字节）。单位：像素。
+// bridge 会校验该尺寸，修改前必须同步改 C++ 侧。
 pub const IMAGE_WIDTH: u32 = 1440;
 pub const IMAGE_HEIGHT: u32 = 1080;
 
@@ -42,7 +41,7 @@ pub struct ImageMeta {
     pub width: u32,        // @16 图像宽，单位像素
     pub height: u32,       // @20 图像高，单位像素
     pub buffer_id: u8,     // @24 该帧像素落在图像池的第几个 buffer（0..=2）
-    pub format: u8,        // @25 像素格式（0 = RGB8）
+    pub format: u8,        // @25 像素格式（0 = **BGR8**，OpenCV 原生顺序；整条 IPC 统一）
     pub _pad: [u8; 6],     // @26 填充至 32 字节
 }
 // 编译期断言：大小不符即编译失败——这是"布局契约"的硬约束。
@@ -75,6 +74,16 @@ impl Default for PoseMeta {
 
 /// 云台指令（视觉程序 → 仿真）。总大小 32 字节，对齐 32。
 /// 字段偏移：timestamp_ns@0, yaw_deg@8, pitch_deg@12, distance_m@16, fire_advice@20, _pad@21。
+/// `_pad` 的用法（全部是**向后兼容扩展**，旧视觉端留 0 即自动失效）：
+/// - `_pad[0..4]` = yaw 角速度（f32，rad/s）
+/// - `_pad[4..8]` = pitch 角速度（f32，rad/s，与 pitch_deg 同向）
+/// - `_pad[8]` bit0 = 角速度有效；bit1 = 角加速度有效
+/// - `_pad[9..11]` = yaw 角加速度（**i16 定点，小端，scale=1000**，即 ±32.767 rad/s²）
+/// 为什么角加速度用 i16 定点而不是 f32：`_pad` 只剩 2 字节，且扩结构会连带移动
+/// `ShmMetaRegion` 里 `camera_info@1728` 之后的**所有**偏移（三缓冲也要从 192 变 256），
+/// 视觉端必须同步改整套布局。定点编码做到零布局变更，代价只是分辨率 0.001 rad/s² ——
+/// 而掉头峰值 α 约 10~20 rad/s²，这个分辨率远高于实际需要。
+/// 只给 yaw 是因为掉头/摆动/小陀螺的角加速度几乎全在 yaw 上（pitch 变化慢、α 小）。
 #[repr(C, align(32))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GimbalCmd {
@@ -86,6 +95,50 @@ pub struct GimbalCmd {
     pub _pad: [u8; 11],    // @21 填充至 32 字节
 }
 const _: () = assert!(size_of::<GimbalCmd>() == 32);
+
+impl GimbalCmd {
+    /// 视觉端是否在保留字节里填了**前馈角速度**（`dyaw/dt`、`dpitch/dt`）。
+    /// 这是对 32 字节协议的**纯向后兼容扩展**：字段偏移、单位、坐标系一律不变，
+    /// 只占用原本 `_pad` 的位置。旧视觉端不填（整段为 0）→ 标志位为 0 →
+    /// 仿真器自动退回"用连续指令差分估角速度"的旧路径，行为完全不变。
+    /// 布局（小端）：
+    /// - `_pad[0..4]` = yaw_rate，角速度，单位 rad/s（odom 系，正方向与 `yaw_deg` 一致）
+    /// - `_pad[4..8]` = pitch_rate，单位 rad/s（正方向与 `pitch_deg` 一致；
+    ///   仿真器接收时会统一取负，与 `pitch_deg → 内部 pitch` 的换算约定保持一致）
+    /// - `_pad[8]` bit0 = 1 表示上面两个值有效
+    /// - `_pad[9..11]` 保留
+    pub fn has_rate_feedforward(&self) -> bool {
+        self._pad[8] & 0b1 != 0
+    }
+
+    /// 前馈偏航角速度，单位 **rad/s**（仅在 `has_rate_feedforward()` 为真时有意义）。
+    pub fn yaw_rate_ff(&self) -> f32 {
+        f32::from_le_bytes([self._pad[0], self._pad[1], self._pad[2], self._pad[3]])
+    }
+
+    /// 前馈俯仰角速度，单位 **rad/s**（仅在 `has_rate_feedforward()` 为真时有意义）。
+    pub fn pitch_rate_ff(&self) -> f32 {
+        f32::from_le_bytes([self._pad[4], self._pad[5], self._pad[6], self._pad[7]])
+    }
+
+    /// 视觉端是否下发了**角加速度**前馈（`d²yaw/dt²`）。
+    /// 与角速度一样是纯向后兼容扩展：占 `_pad[8]` 的 bit1，旧视觉端留 0 即视为未启用，
+    /// 仿真端行为完全不变。
+    /// 为什么值得单独占一个标志位：角加速度**必须由视觉端算**。视觉手里有 pre_plan 轨迹，
+    /// 二阶导是解析的；而仿真端只有 20Hz 的离散角度序列，差分估 α 会把噪声放大
+    /// `1/dt²`（20Hz 下 400 倍）—— 实测这条路走不通（增益 0.004 与 0.006 表现完全一样，
+    /// 因为估计值一直顶在限幅上）。
+    pub fn has_accel_feedforward(&self) -> bool {
+        self._pad[8] & 0b10 != 0
+    }
+
+    /// 前馈偏航**角**加速度，单位 **rad/s²**（仅在 `has_accel_feedforward()` 为真时有意义）。
+    /// 定点编码：`实际值 = raw_i16 / 1000`，可表示 ±32.767 rad/s²，分辨率 0.001。
+    /// 正方向与 `yaw_deg` 一致（不需要取负，与 pitch 不同）。
+    pub fn yaw_acc_ff(&self) -> f32 {
+        i16::from_le_bytes([self._pad[9], self._pad[10]]) as f32 / 1000.0
+    }
+}
 
 /// 相机内参（针孔模型）。总大小 128 字节，对齐 64（尾部有 16 字节对齐填充）。
 /// 字段偏移：timestamp_ns@0, fx@8, fy@16, cx@24, cy@32, distortion@40, width@80, height@84, _pad@88。
@@ -106,8 +159,6 @@ const _: () = assert!(size_of::<CameraInfo>() == 128);
 
 /// 底盘运动学观测（供视觉/控制算法做状态估计）。总大小 128 字节，对齐 64。
 /// 字段偏移：frame_seq@0, timestamp_ns@8, dt_s@16, v_body@20, wz_radps@28,
-/// wheel_linear_mps@32, wheel_angular_radps@48, a_body@64, alpha_z_radps2@72,
-/// rpy_rad@76, gyro_xyz_radps@88, accel_xyz_mps2@100, _pad@112。
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct ChassisObservation {
@@ -358,8 +409,6 @@ pub enum PoseIndex {
     Odom = 1,   // 云台世界位置（里程计原点）
     Muzzle = 2, // 枪口相对云台偏移
     Camera = 3, // 相机相对云台偏移
-    // Legacy compatibility channel.
-    // New integrations should consume `ShmMetaRegion::chassis_observation` instead.
     // 兼容旧消费者的第 4 槽（内容复用为底盘观测），新集成应改读 chassis_observation。
     ChassisObservation = 4,
 }
@@ -436,5 +485,55 @@ impl Default for ShmMetaRegion {
             ground_truth: GroundTruthBatch::default(),
             runtime_state: RuntimeState::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod accel_ff_tests {
+    use super::*;
+
+    /// 定点编码往返：i16/1000 覆盖 ±32.767 rad/s²，分辨率 0.001。
+    /// 掉头峰值 α 约 10~20，这个量程与精度都够（差分估计的噪声本身就有 0.5）。
+    #[test]
+    fn yaw_acc_ff_roundtrip() {
+        for &a in &[0.0_f32, 0.001, 1.85, -1.85, 10.0, -20.5, 32.767, -32.767] {
+            let mut cmd = GimbalCmd::default();
+            let raw = (a * 1000.0).round() as i16;
+            cmd._pad[9..11].copy_from_slice(&raw.to_le_bytes());
+            cmd._pad[8] |= 0b10;
+            assert!(cmd.has_accel_feedforward(), "bit1 应置位");
+            assert!(
+                (cmd.yaw_acc_ff() - a).abs() <= 0.0011,
+                "a={a} 解码得到 {}",
+                cmd.yaw_acc_ff()
+            );
+        }
+    }
+
+    /// 旧视觉端（`_pad` 全 0）必须被识别成"没有前馈"，行为退回旧路径。
+    #[test]
+    fn flags_off_by_default() {
+        let cmd = GimbalCmd::default();
+        assert!(!cmd.has_accel_feedforward());
+        assert!(!cmd.has_rate_feedforward());
+    }
+
+    /// bit0（角速度有效）与 bit1（角加速度有效）互不干扰。
+    #[test]
+    fn flags_are_independent() {
+        let mut cmd = GimbalCmd::default();
+        cmd._pad[8] = 0b01;
+        assert!(cmd.has_rate_feedforward());
+        assert!(!cmd.has_accel_feedforward());
+        cmd._pad[8] = 0b10;
+        assert!(!cmd.has_rate_feedforward());
+        assert!(cmd.has_accel_feedforward());
+    }
+
+    /// 结构体尺寸绝不能变（shm 布局依赖它）。
+    #[test]
+    fn size_stays_32() {
+        assert_eq!(size_of::<GimbalCmd>(), 32);
+        assert_eq!(size_of::<GimbalTripleBuffer>(), 192);
     }
 }

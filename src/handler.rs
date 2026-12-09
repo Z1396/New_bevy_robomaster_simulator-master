@@ -1,15 +1,12 @@
 //! 能量机关命中的"观察者"集合：响应 power_rune 状态机发出的事件，负责统计与音效。
-//!
 //! 与 `robomaster/armor/collision.rs` 是同一套观察者套路（观察者 = 事件发生时被调用的回调，
 //! 不是每帧系统；详见该文件文件头），区别是这里**不判定碰撞**，只消费上游算好的结果：
-//!
 //! 事件契约（数据流）：
 //! 1. `power_rune/collision.rs::handle_rune_collision` 检测到子弹打中靶位后，调用
 //!    `MechanismState::hit`（state.rs）算出 `RuneHitOutcome`，再 `commands.trigger` 发出
 //!    `RuneHit` 事件（附带 `HitResult`）；
 //! 2. 若该结果表示"机关已激活"，上游再补发一个 `RuneActivated` 事件；
 //! 3. 本文件的 `on_hit` / `on_activate` 分别监听这两个事件，做统计累加与播放音效。
-//!
 //! 两个观察者在 main.rs 用 `.add_observer(on_hit)` / `.add_observer(on_activate)` 注册。
 
 use bevy::{

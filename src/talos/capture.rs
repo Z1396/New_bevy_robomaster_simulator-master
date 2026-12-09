@@ -1,5 +1,4 @@
 //! Talos 离屏图像捕获：把仿真相机渲染出的一帧图像，连同该帧的位姿，一起经 IPC 发出。
-//!
 //! 【与 `src/capture/` 管线的关系】本文件**不重复造轮子**，而是复用通用捕获管线：
 //! - `src/capture/`（driver.rs 等）是引擎中立的"离屏渲染 + GPU 回读"框架——
 //!   负责建离屏相机、把渲染结果拷回 CPU 内存，并通过 `GpuCaptureHandler` /
@@ -7,11 +6,9 @@
 //! - 本文件只实现这三个 trait 的 Talos 版本（`TalosSnapshotCreator` / `TalosSnapshotSync`
 //!   / `TalosSnapshot`），在回调里把图像数据 + 位姿字节发出去。别的模块（如 ros2）
 //!   也复用同一套管线，只是回调换成自己的实现。
-//!
 //! 【帧同步的关键】图像、位姿、真值必须来自**同一次世界快照**，否则会出现"画面是上一帧、
 //! 位姿是这一帧"的错配。做法：在 `ExtractSchedule`（渲染线程从主世界拷贝数据的阶段）
 //! 里一次性抓取相机/云台/枪口位姿到 `ExtractedPoseData`，之后 GPU 回读完成时直接用这份快照。
-//!
 //! 【Extract 渲染阶段】Bevy 渲染在独立子 App（`RenderApp`）里跑；`Extract` 是每帧把主世界
 //! 数据搬进渲染世界的参数包装器（见 `extract_pose_data` 的形参），没被 `Extract<>` 包着的
 //! 数据在渲染阶段读不到。
@@ -32,7 +29,7 @@ use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, RenderApp, RenderSystems};
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use talos_ipc::*;
@@ -57,7 +54,6 @@ pub fn advance_talos_frame_stamp(mut stamp: ResMut<TalosFrameStamp>) {
     stamp.timestamp_ns = now_ns();
 }
 
-/// Extracted pose data from MainApp to RenderApp for synchronized publishing
 /// 在 `ExtractSchedule` 抓拍、随渲染世界携带到图像回读完成的"位姿快照"。
 #[derive(Resource, Clone, Default)]
 pub struct ExtractedPoseData {
@@ -68,7 +64,6 @@ pub struct ExtractedPoseData {
     pub valid: bool,
 }
 
-/// Pose data captured at frame snapshot time
 /// 一帧内一次性抓取的位姿集合（**均已转到 ROS 坐标系**）。
 #[derive(Clone)]
 struct CapturedPoseData {
@@ -138,12 +133,12 @@ impl SnapshotAsync for TalosSnapshot {
     // `CapturedFrame<'_>` 带生命周期的借用：`frame.data` 是渲染回读缓冲的切片，
     // 只在本次回调内有效，故不复制、直接发（零拷贝）。
     fn captured(&mut self, frame: CapturedFrame<'_>) {
-        // 只要 RGB8（其余如深度图本次不用）——`!=` 直接跳过。
-        if frame.kind != CapturedFrameKind::Rgb8 {
+        // 只要 BGR8（其余如深度图本次不用）——`!=` 直接跳过。
+        if frame.kind != CapturedFrameKind::Bgr8 {
             return;
         }
 
-        // RGB8 每像素 3 字节，做长度自检防止越界/错帧。
+        // BGR8 每像素 3 字节（字节序 B,G,R），做长度自检防止越界/错帧。
         let expected_size = (frame.width * frame.height * 3) as usize;
         if frame.data.len() != expected_size {
             warn!(
@@ -163,13 +158,16 @@ impl SnapshotAsync for TalosSnapshot {
             return;
         }
 
+        // 不做应用层限流：每一帧都提交图像。
+        // 网络跟不上时，由 TCP 线程的“只保留最新帧”槽位 + 发送超时机制自然丢帧，
+        // 而不是在源头把帧率压死；实际能发多少由 bridge/网络决定。
         if let Ok(mut publisher) = self.ctx.lock() {
-            // 加锁发布"图像 + 位姿"这一对：`before_commit` 闭包保证位姿紧贴图像一同提交，
-            // 两者共享同一 frame_seq/timestamp_ns，接收端可据此配对。返回值此处忽略。
             let _ = publisher.try_publish_synchronized_image(
                 frame.data,
                 self.frame_seq,
                 self.timestamp_ns,
+                frame.capture_ms,
+                frame.pipeline_start,
                 |publisher| {
                     publish_pose_data(publisher, self.frame_seq, self.timestamp_ns, &self.pose);
                 },
@@ -190,7 +188,13 @@ impl GpuCaptureHandler for TalosSnapshotCreator {
         world: &World,
         _frame_id: Option<CaptureFrameId>,
     ) -> Option<Box<dyn SnapshotSync>> {
-        // Timestamp, frame sequence and pose must come from the same ExtractSchedule snapshot.
+        // 断线时跳过整段 GPU 拷贝 + 6.2MB 读回：对端 TCP 没连上就没有任何消费者，
+        // 每帧白做离屏渲染 + 读回只会拖低主循环 FPS（连上后行为完全不变）。
+        if let Some(ctx) = world.get_resource::<TalosCaptureContext>() {
+            if !ctx.image_stream_connected.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
         // 时间戳/帧号/位姿必须来自同一次 Extract 快照，否则图文错位。
         // `world.get_resource::<...>()?`：资源不存在（如首帧尚未提取）就返回 None。
         let extracted = world.get_resource::<ExtractedPoseData>()?;
@@ -221,6 +225,9 @@ pub struct TalosCaptureContextShared(pub Arc<Mutex<TalosIpcPublisher>>);
 pub struct TalosCaptureContext {
     pub publisher: Arc<Mutex<TalosIpcPublisher>>,// 网络发布端句柄，用于发送图像/位姿。
     pub fov_y: f32, //fov_y 视场角（弧度）
+    // 图像流是否已连上（Net 模式由后台 TCP 线程实时更新；Shm 模式恒真）。
+    // `captured` 据此在断线时返回 None，跳过整段 GPU 拷贝 + 6.2MB 读回。
+    pub image_stream_connected: Arc<AtomicBool>,
 }
 
 /// 捕获插件：把通用捕获管线（`CaptureBundle`）接上 Talos 的回调与调度。
@@ -321,7 +328,6 @@ impl Plugin for TalosCapturePlugin {
     }
 }
 
-/// Extract pose data from MainApp to RenderApp
 /// 在 `ExtractSchedule` 一次性抓取本帧位姿，写入 `ExtractedPoseData` 供渲染线程后续发送。
 fn extract_pose_data(
     mut pose_data: ResMut<ExtractedPoseData>,
@@ -437,12 +443,75 @@ fn captured_pose_data(
 }
 
 /// 把本帧所有位姿/观测打包发布（`index` 决定写到哪个逻辑槽位，见 layout.rs 的 `PoseIndex`）。
+/// `[pose_tx]` 诊断的节流时刻（纳秒，0 = 尚未打印过）。
+static LAST_POSE_TX_LOG_NS: AtomicU64 = AtomicU64::new(0);
+/// `[pose_tx]` 诊断：上一条日志的帧号与时刻，用来算**位姿包的实际提交速率**。
+static LAST_POSE_TX_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_POSE_TX_T_NS: AtomicU64 = AtomicU64::new(0);
+
+/// 从 ROS 系四元数 `[w,x,y,z]` 里解出 yaw —— **与视觉端应有的解码方式一致**。
+/// 这条日志的意义：2026-11-19 联调发现，视觉端日志里的 `gimbal_yaw`
+/// 与仿真器实际发出的朝向**符号相反**（同一时刻逐点对比：`-gimbal ≈ act`，
+/// 残差 0.004~0.042 rad，恰好对应约 100ms 的传输延迟；不翻符号时残差高达 0.56 rad）。
+/// 这里把"发出去的原始四元数"和"按标准 ROS 约定解出的 yaw"一起打出来，
+/// 两边各跑一次就能判定是**分量顺序**（ROS 惯用 x,y,z,w）还是**符号**搞错了。
+fn ros_quat_yaw(q: [f32; 4]) -> f32 {
+    let [w, x, y, z] = q;
+    // 标准 ROS（Z-up，右手）yaw：绕 +Z 的转角。
+    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z))
+}
+
+/// 诊断：每 0.25s 打一条"实际发出去的云台朝向"。
+///
+/// `age` = 本帧**采集时刻** → **此刻真正写出包**的时间差，单位毫秒。
+/// 为什么这个数值得盯：位姿包只在"图像同步提交"时发布（见 `try_publish_synchronized_image`
+/// 的 `before_commit`），所以要等 GPU 回读 + BGR 转换走完才发得出去。
+/// 视觉端的 `gimbal_yaw` 若取自这个包，它看到的姿态就比仿真里晚 `age` 那么多；
+/// 一旦 `age × 目标角速度` 接近 1°，图上就会表现为"云台总差一截"，
+/// 而仿真内部的 `err_pid` 却是好的——两种口径差的就是这个龄期。
+///
+/// `rate` = 位姿包实际提交速率（帧/秒）。远低于渲染帧率说明包被丢弃
+/// （`synchronized_frame_consumed` 没被及时清掉），视觉端拿到的是更旧的样本。
+fn log_pose_tx(frame_seq: u64, timestamp_ns: u64, pose: &CapturedPoseData) {
+    let now = now_ns();
+    let last = LAST_POSE_TX_LOG_NS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 250_000_000 {
+        return;
+    }
+    LAST_POSE_TX_LOG_NS.store(now, Ordering::Relaxed);
+
+    // 龄期：取不到系统时间或时间戳为 0 时 `saturating_sub` 得 0，不会打出负数。
+    let age_ms = now.saturating_sub(timestamp_ns) as f64 / 1.0e6;
+
+    // 提交速率：用"帧号差 / 时间差"，避免把节流间隔当成发送间隔。
+    let prev_seq = LAST_POSE_TX_SEQ.swap(frame_seq, Ordering::Relaxed);
+    let prev_t = LAST_POSE_TX_T_NS.swap(now, Ordering::Relaxed);
+    let rate = match (prev_t, now.checked_sub(prev_t)) {
+        (0, _) | (_, None) => 0.0,
+        (_, Some(dt)) if dt > 0 => {
+            frame_seq.saturating_sub(prev_seq) as f64 * 1.0e9 / dt as f64
+        }
+        _ => 0.0,
+    };
+
+    let [w, x, y, z] = pose.gimbal_quat;
+    info!(
+        "[pose_tx] seq={frame_seq} age={age_ms:.1}ms rate={rate:.0}/s \
+         quat(w,x,y,z)=({w:+.4},{x:+.4},{y:+.4},{z:+.4}) yaw={:+.4}",
+        ros_quat_yaw(pose.gimbal_quat)
+    );
+}
+
 fn publish_pose_data(
     publisher: &mut TalosIpcPublisher,
     frame_seq: u64,
     timestamp_ns: u64,
     pose: &CapturedPoseData, // 本帧所有位姿/观测
 ) {
+    // 【诊断·临时】每 0.25s 打一条"发出去的云台朝向"，供与视觉端解码值逐点对照。
+    // 带上 `timestamp_ns`：日志里的 `age` 就是"这一帧从采集到真正发出"的延迟。
+    log_pose_tx(frame_seq, timestamp_ns, pose);
+
     // Odom 槽：云台世界位置 + 单位四元数 `[1,0,0,0]`（位置槽不带旋转，故给恒等旋转）。
     publisher.publish_pose(
         PoseIndex::Odom, // index odom 云台在世界坐标系位置
@@ -504,4 +573,72 @@ fn publish_pose_data(
         frame_seq,
         timestamp_ns,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quat_from_ipc(q: [f32; 4]) -> Quat {
+        Quat::from_xyzw(q[1], q[2], q[3], q[0])
+    }
+
+    /// 静止世界点 + 云台扫描：IPC/talos TF 链重建的点必须仍等于原世界点。
+    /// 该测试不依赖网络，用于把“外参公式错误”与“图像/位姿错帧”分开验证。
+    #[test]
+    fn ipc_tf_reconstruction_keeps_static_point_fixed_during_gimbal_scan() {
+        let world_point = Vec3::new(1.2, 0.35, -5.0);
+        let muzzle_local = Transform::from_translation(Vec3::new(0.03, 0.02, -0.11))
+            .with_rotation(Quat::from_euler(EulerRot::ZYX, 0.04, -0.02, 0.03));
+        let view_offset = Vec3::new(0.015, 0.06, -0.04);
+        let chassis = ChassisObservationFrame::default();
+        let optical_from_link = Quat::from_euler(EulerRot::ZYX, -PI / 2.0, 0.0, -PI / 2.0);
+
+        for (yaw, pitch) in [(-0.7, -0.2), (-0.25, 0.1), (0.0, 0.0), (0.35, 0.25), (0.8, -0.1)] {
+            let gimbal = Transform::from_translation(Vec3::new(0.4, 1.1, 0.2))
+                .with_rotation(Quat::from_euler(EulerRot::ZYX, yaw, pitch, 0.0));
+            let camera = Transform::from_translation(
+                gimbal.translation + gimbal.rotation * view_offset,
+            )
+            .with_rotation(
+                gimbal.rotation
+                    * muzzle_local.rotation
+                    * Quat::from_euler(EulerRot::ZYX, 0.0, 0.0, PI / 2.0),
+            );
+            let muzzle = Transform::from_translation(
+                gimbal.translation + gimbal.rotation * muzzle_local.translation,
+            )
+            .with_rotation(gimbal.rotation * muzzle_local.rotation);
+
+            let camera_global = GlobalTransform::from(camera);
+            let pose = captured_pose_data(
+                &camera_global,
+                &GlobalTransform::from(gimbal),
+                &GlobalTransform::from(muzzle),
+                &muzzle_local,
+                &chassis,
+                7,
+                123,
+            );
+
+            // 模拟 PnP 的真值输入：先把世界点投到 Bevy 相机系，再转成
+            // OpenCV optical（x 右、y 下、z 前）；Bevy 相机是 x 右、y 上、z 后。
+            let point_camera = camera_global.affine().inverse().transform_point3(world_point);
+            let point_optical = Vec3::new(point_camera.x, -point_camera.y, -point_camera.z);
+
+            // 按 talos fast_tf 树重建：odom 平移 → gimbal 旋转 → camera_link 平移
+            // → camera_optical 固定旋转。四路数据全部来自上面的 IPC 快照。
+            let gimbal_rotation = quat_from_ipc(pose.gimbal_quat);
+            let optical_rotation = gimbal_rotation * optical_from_link;
+            let camera_position = Vec3::from(pose.gimbal_ros)
+                + gimbal_rotation * Vec3::from(pose.camera_rel);
+            let reconstructed = camera_position + optical_rotation * point_optical;
+            let expected = to_ros_translation(world_point);
+            let error = (reconstructed - expected).length();
+            assert!(
+                error < 2.0e-4,
+                "static point moved after IPC/TF reconstruction: yaw={yaw}, pitch={pitch}, error={error} m, reconstructed={reconstructed:?}, expected={expected:?}"
+            );
+        }
+    }
 }

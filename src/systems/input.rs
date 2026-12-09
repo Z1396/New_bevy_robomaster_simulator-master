@@ -1,9 +1,7 @@
 //! 车辆操控：底盘运动、云台瞄准、操控车切换。
-//!
 //! 两组操控对象：
 //! - `*_controls`（本机）：作用于带 `Controlled` 的玩家车；
 //! - `remote_*_controls`（遥控）：作用于带 `ActiveSlapper` 的被选中 AI 车。
-//!
 //! 关键过滤组合：底盘节点用 `With<InfantryChassis>`、云台节点用 `With<InfantryGimbal>`，
 //! 且各自 `Without` 对方——因为两种组件都可能同时挂 `Controlled`，必须靠过滤器区分节点。
 
@@ -181,6 +179,52 @@ pub fn remote_vehicle_controls(
     );
 }
 
+/// 手控云台的角速度平滑器（`Local` 系统私有状态，跨帧持久）。
+/// 为什么需要它：键盘方向键给的是 -1 / 0 / 1 的**阶跃**输入。原来的写法直接
+/// `输入 × 速度 × dt` 累加角度 → 按下瞬间满速、松手瞬间归零，又冲又硬。
+/// 这里先把输入换算成"目标角速度"，再让当前角速度以一阶指数低通逼近它，
+/// 于是起步有加速、松手有减速，视觉上就是"丝滑"。
+/// `alpha = 1 - exp(-dt/tau)` 是帧率无关的写法：帧率抖动不会改变平滑程度。
+// `pub`：`gimbal_controls` / `remote_gimbal_controls` 是公开系统函数，其参数类型
+// 必须至少同样可见，否则 Rust 会报 "private type in public interface"。
+// 字段仍私有，外部只能拿到类型、碰不到内部状态。
+#[derive(Default)]
+pub struct ManualGimbalMotion {
+    yaw_velocity: f32, // 当前偏航角速度，单位 rad/s
+    pitch_velocity: f32, // 当前俯仰角速度，单位 rad/s
+}
+
+impl ManualGimbalMotion {
+    /// 朝 `input * max_speed` 逼近一帧，返回本帧实际使用的角速度，单位 rad/s。
+    /// `tau` 是时间常数（秒）：越小越跟手、越大越绵；`tau <= 0` 关闭平滑（退回原行为）。
+    fn advance(&mut self, input: Vec2, max_speed: f32, tau: f32, dt: f32) -> Vec2 {
+        let alpha = if tau > 0.0 {
+            1.0 - (-dt / tau).exp()
+        } else {
+            1.0
+        };
+        let target = input * max_speed;
+        self.yaw_velocity += (target.x - self.yaw_velocity) * alpha;
+        self.pitch_velocity += (target.y - self.pitch_velocity) * alpha;
+        // 松手且速度已极小时直接吸附到 0，消除指数长尾带来的长时间微动
+        // （思路同底盘 `update_chassis_rotation` 的 CHASSIS_ROTATION_STOP_EPSILON）。
+        if input.x.abs() < 1e-3 && input.y.abs() < 1e-3 {
+            if self.yaw_velocity.abs() < 1e-3 {
+                self.yaw_velocity = 0.0;
+            }
+            if self.pitch_velocity.abs() < 1e-3 {
+                self.pitch_velocity = 0.0;
+            }
+        }
+        Vec2::new(self.yaw_velocity, self.pitch_velocity)
+    }
+
+    /// 自瞄接管期间清空惯性：否则切回手控时会带着旧角速度自己转一下。
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// 本机云台手动瞄准（自瞄订阅开启时交给 gimbal_pid 接管，本系统直接返回）。
 pub fn gimbal_controls(
     time: Res<Time>,    // 时间组件，用于获取 dt
@@ -189,9 +233,12 @@ pub fn gimbal_controls(
     config: Res<SimulationConfig>,   // 模拟配置
     // (With<Controlled>, Without<InfantryChassis>) 表示只作用于本机玩家车的云台节点
     gimbal: Single<(&mut Transform, &mut InfantryGimbal),(With<Controlled>, Without<InfantryChassis>),>,
+    // 【丝滑化】系统私有的角速度状态，跨帧持久；不必给 InfantryGimbal 组件加字段。
+    mut motion: Local<ManualGimbalMotion>,
 ) {
     // 自瞄开启时不接受手动输入，避免两套控制互相打架。
     if enabled.load(Ordering::Acquire) {
+        motion.reset(); // 清空惯性，切回手控时从静止起步
         return;
     }
 
@@ -204,16 +251,26 @@ pub fn gimbal_controls(
 
     // 从控制器中获取输入
     let controller = controller.controlled;
-    // 转角增量 = 速度(rad/s) × 输入 × 精度缩放 × dt。
-    let rotation_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale() * dt;
-    gimbal_data.local_yaw += controller.gimbal.x * rotation_speed;
-    gimbal_data.pitch += controller.gimbal.y * rotation_speed;
-
-    // 俯仰夹在配置的上下限内（config 的 gimbal_pitch_limit，单位弧度）。
-    gimbal_data.pitch = gimbal_data.pitch.clamp(
-        -config.vehicle.gimbal_pitch_limit,
-        config.vehicle.gimbal_pitch_limit,
+    // 目标角速度上限 = 配置最大转速 × 精瞄缩放，单位 rad/s。
+    let max_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale();
+    // 【丝滑化】把阶跃输入平滑成角速度，再积分成角度（而不是直接按输入累加角度）。
+    let velocity = motion.advance(
+        controller.gimbal,
+        max_speed,
+        config.vehicle.gimbal_manual_smooth_tau,
+        dt,
     );
+    gimbal_data.local_yaw += velocity.x * dt;
+    gimbal_data.pitch += velocity.y * dt;
+
+    // 俯仰限位。触到边界且还在往外推时把该轴角速度清零，
+    // 避免"顶住限位后反向要先等平滑器减速"的粘滞感。
+    let limit = config.vehicle.gimbal_pitch_limit;
+    let clamped_pitch = gimbal_data.pitch.clamp(-limit, limit);
+    if clamped_pitch != gimbal_data.pitch && clamped_pitch * velocity.y > 0.0 {
+        motion.pitch_velocity = 0.0;
+    }
+    gimbal_data.pitch = clamped_pitch;
     // 云台姿态：输入 → 云台姿态（Input 阶段）
     let gimbal_rotation =
         Quat::from_euler(EulerRot::YXZ, gimbal_data.local_yaw, gimbal_data.pitch, 0.0);
@@ -231,6 +288,8 @@ pub fn remote_gimbal_controls(
         // (With<ActiveSlapper>, Without<InfantryChassis>) 表示只作用于被 Tab 选中的 AI 车的云台
         (With<ActiveSlapper>, Without<InfantryChassis>),
     >,
+    // 与本机手控同款平滑器（两个系统各有自己的 Local 状态，互不干扰）。
+    mut motion: Local<ManualGimbalMotion>,
 ) {
     let dt = time.delta_secs();
     // 从云台中获取变换、组件
@@ -241,14 +300,22 @@ pub fn remote_gimbal_controls(
 
     // 从控制器中获取输入
     let controller = controller.remote;
-    let rotation_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale() * dt; // 云台旋转速度（弧度/秒）
-    gimbal_data.local_yaw += controller.gimbal.x * rotation_speed; // 累加 yaw 角度
-    gimbal_data.pitch += controller.gimbal.y * rotation_speed; // 累加 pitch 角度
-    // 俯仰夹在配置的上下限内（config 的 gimbal_pitch_limit，单位弧度）。
-    gimbal_data.pitch = gimbal_data.pitch.clamp(
-        -config.vehicle.gimbal_pitch_limit,
-        config.vehicle.gimbal_pitch_limit,
+    let max_speed = config.vehicle.gimbal_rotation_speed * controller.gimbal_scale();
+    let velocity = motion.advance(
+        controller.gimbal,
+        max_speed,
+        config.vehicle.gimbal_manual_smooth_tau,
+        dt,
     );
+    gimbal_data.local_yaw += velocity.x * dt;
+    gimbal_data.pitch += velocity.y * dt;
+    // 俯仰限位 + 触顶时清该轴角速度，理由见 gimbal_controls。
+    let limit = config.vehicle.gimbal_pitch_limit;
+    let clamped_pitch = gimbal_data.pitch.clamp(-limit, limit);
+    if clamped_pitch != gimbal_data.pitch && clamped_pitch * velocity.y > 0.0 {
+        motion.pitch_velocity = 0.0;
+    }
+    gimbal_data.pitch = clamped_pitch;
     // 云台姿态：输入 → 云台姿态（Input 阶段）
     let gimbal_rotation =
         Quat::from_euler(EulerRot::YXZ, gimbal_data.local_yaw, gimbal_data.pitch, 0.0);
@@ -257,7 +324,6 @@ pub fn remote_gimbal_controls(
 }
 
 /// Tab 切换"操控哪台车"：把 `ActiveSlapper` 从当前车摘掉、挂到环形序列的下一台。
-///
 /// `ActiveSlapper` 在根实体**和所有后代**上都要一致地存在/移除：根实体上的有无决定
 /// 展示战车自转系统是否匹配（见 spin.rs），后代上的有无决定各操控系统能否用
 /// `With/Without<ActiveSlapper>` 命中云台/底盘节点。
@@ -310,7 +376,6 @@ pub fn switch_slapper_control(
 
     // 切换到下一台车
     let next_root = roots[next_idx];
-    // 判断下一个车是否是展示战车
     // Spinning 组件全程不摘不挂，切换状态完全由 ActiveSlapper 的有无决定。
     if spinning_roots.contains(next_root) {
         // 展示战车被选中：同批瞬间刹停（角速度清零 + 角阻尼恢复）
@@ -441,5 +506,90 @@ mod tests {
         let (_, pitch, roll) = transform.rotation.to_euler(EulerRot::YXZ);
         assert!((roll + CHASSIS_TILT_LIMIT).abs() < 1e-5);
         assert!((pitch - CHASSIS_TILT_LIMIT).abs() < 1e-5);
+    }
+
+    // ── 手控云台"丝滑化"的回归测试 ──────────────────────────────────────────
+    // 这些断言钉住的是手感契约：按下不再瞬间满速、松手不再瞬间停、
+    // 平滑程度不随帧率变化、tau=0 能完整退回旧行为。
+
+    /// 按下一帧：角速度必须从 0 起步、且**小于**最大速度（不是阶跃到满速）。
+    #[test]
+    fn manual_gimbal_does_not_jump_to_full_speed_in_one_frame() {
+        let mut motion = ManualGimbalMotion::default();
+        let v = motion.advance(Vec2::new(1.0, 0.0), 3.0, 0.10, 1.0 / 60.0);
+        assert!(v.x > 0.0, "按下后应立刻开始转，实得 {}", v.x);
+        assert!(
+            v.x < 3.0,
+            "第一帧不应到达满速 3.0 rad/s（否则就是没平滑），实得 {}",
+            v.x
+        );
+        assert_eq!(v.y, 0.0, "pitch 没输入就不该动");
+    }
+
+    /// 持续按住约 1 秒：角速度应收敛到目标速度附近。
+    #[test]
+    fn manual_gimbal_converges_to_target_speed() {
+        let mut motion = ManualGimbalMotion::default();
+        let mut v = Vec2::ZERO;
+        for _ in 0..60 {
+            v = motion.advance(Vec2::new(1.0, 0.0), 3.0, 0.10, 1.0 / 60.0);
+        }
+        assert!(
+            (v.x - 3.0).abs() < 0.01,
+            "1 秒后应基本达到 3.0 rad/s，实得 {}",
+            v.x
+        );
+    }
+
+    /// 松手：速度先保持（有惯性滑行），再衰减到 0，而不是瞬间归零。
+    #[test]
+    fn manual_gimbal_coasts_then_stops_when_released() {
+        let mut motion = ManualGimbalMotion::default();
+        for _ in 0..30 {
+            motion.advance(Vec2::new(1.0, 0.0), 3.0, 0.10, 1.0 / 60.0);
+        }
+        let first = motion.advance(Vec2::ZERO, 3.0, 0.10, 1.0 / 60.0);
+        assert!(first.x > 0.0, "松手第一帧应仍在惯性滑行");
+        let mut last = first;
+        for _ in 0..120 {
+            last = motion.advance(Vec2::ZERO, 3.0, 0.10, 1.0 / 60.0);
+        }
+        assert_eq!(last.x, 0.0, "2 秒后应完全停下（死区吸附生效）");
+    }
+
+    /// 帧率无关：同样的 0.2 秒，60 FPS 与 120 FPS 走出的速度应几乎一致。
+    #[test]
+    fn manual_gimbal_smoothing_is_frame_rate_independent() {
+        let mut slow = ManualGimbalMotion::default();
+        let mut fast = ManualGimbalMotion::default();
+        for _ in 0..12 {
+            slow.advance(Vec2::new(1.0, 0.0), 3.0, 0.10, 1.0 / 60.0);
+        }
+        for _ in 0..24 {
+            fast.advance(Vec2::new(1.0, 0.0), 3.0, 0.10, 1.0 / 120.0);
+        }
+        assert!(
+            (slow.yaw_velocity - fast.yaw_velocity).abs() < 0.01,
+            "60FPS={} 与 120FPS={} 应一致",
+            slow.yaw_velocity,
+            fast.yaw_velocity
+        );
+    }
+
+    /// `tau <= 0` 是"关闭平滑"开关：退回原来"按下即满速、松手即停"的行为。
+    #[test]
+    fn manual_gimbal_tau_zero_disables_smoothing() {
+        let mut motion = ManualGimbalMotion::default();
+        let pressed = motion.advance(Vec2::new(1.0, 0.0), 3.0, 0.0, 1.0 / 60.0);
+        assert_eq!(pressed.x, 3.0, "tau=0 时第一帧就该满速");
+        let released = motion.advance(Vec2::ZERO, 3.0, 0.0, 1.0 / 60.0);
+        assert_eq!(released.x, 0.0, "tau=0 时松手应立刻停");
+
+        // 自瞄接管后 reset：切回手控不能带着旧速度自己转。
+        let mut other = ManualGimbalMotion::default();
+        other.advance(Vec2::new(1.0, 1.0), 3.0, 0.10, 1.0 / 60.0);
+        other.reset();
+        assert_eq!(other.yaw_velocity, 0.0);
+        assert_eq!(other.pitch_velocity, 0.0);
     }
 }

@@ -1,22 +1,18 @@
 //! 场景装配：决定"竞技场里最终出现哪些实体、它们按什么顺序出现"。
-//!
 //! 本模块在游戏里管什么：把 assets/ 下的一张张 glTF（地面、标定板、前哨站、科技核心、
 //! 能量机关、双方机器人）按固定顺序加载进世界，并给其中的关键节点打上游戏标签
 //!（标签的具体装配逻辑在 setup.rs 的 setup_* 系列里）。
-//!
 //! 协作者与新手阅读顺序：
 //! 1. 先读 `load_scene`——它是一条直线式的 async 加载序列，顺序本身就是设计；
 //! 2. `ScenePlugin`——把 `load_scene` 包成 `AsyncWorldTask` 资源并在 `PreUpdate` 驱动；
 //! 3. `util/async_world.rs`——提供 `AsyncWorld` 这个可跨帧 await 的世界句柄
 //!    （Bevy 资产加载天然跨多帧，本模块用它把"散落的回调"还原成"顺序的代码"）；
 //! 4. 每个 `w.run(setup_xxx, ...)`——调用 setup.rs 里的一次性系统给刚加载的世界打标签。
-//!
 //! 为什么机器人必须最后生成（本项目最关键的一条知识）：
 //! glTF 世界在"它那一帧资产刚加载完成"时才就绪。若所有 world 一次性 spawn，
 //! `setup_vehicle` 有可能先于环境碰撞体把机器人设成动态刚体（`RigidBody::Dynamic`），
 //! 机器人随即穿透尚未生成的地板一路下落。因此加载被排成一条线性任务：每个
 //! `w.spawn(...).await` 都要等该世界实例就绪才返回，而机器人的 await 排在最后。
-//!
 //! 每个世界"就绪时"的装配（命名、碰撞层、云台接线）由本文件里的 `w.run(setup_xxx, ...)`
 //! 逐个显式完成，而不是留在 `WorldInstanceReady` 观察者里。原先这些装配之间**隐式**
 //! 的先后关系，如今由本文件的线性 await 序列变成**显式**的。
@@ -41,12 +37,11 @@ use crate::components::{
 use crate::robomaster::power_rune::construct::setup_power_rune;
 // 机器人配置（三号步兵、英雄）与各场景根的标记类型。
 use crate::robomaster::prelude::{
-    HERO_ROBOT_CONFIG, INFANTRY_THREE_CONFIG, PowerRuneRoot, Team, TechCoreRoot,
+    HERO_ROBOT_CONFIG, INFANTRY_THREE_CONFIG, PowerRuneRoot, Team,
 };
-use crate::robomaster::tech_core::construct::setup_tech_core;
 // setup.rs 的一次性装配系统：本文件用 `w.run(...)` 在确定时机显式调用它们。
 use crate::setup::{
-    ScanOutpost, setup_collision, setup_dart_launch, setup_outposts, setup_vehicle,
+    ScanOutpost, setup_collision, setup_outposts, setup_vehicle,
 };
 use crate::util::async_world::{AsyncWorld, AsyncWorldTask, drive_async_world};
 
@@ -157,29 +152,35 @@ async fn load_scene(w: AsyncWorld) {
         )
     };
 
-    // Environment first. Every robot below lands on what these build.
     // 中文：环境优先，下面每台机器人都落在这些环境碰撞体之上。
     // `GroundRoot` 打地面标记；`Friction::new(0.5)` 是摩擦系数（无量纲）。
     let ground = w
         .spawn(scene("GROUND.glb"), (GroundRoot, Friction::new(0.5)))
         .await; // .await 等待地面实体生成完成
-    // 在地面里找 `DART_LAUNCH_DIRECTION` 节点打标签（飞镖发射位标记）。
-    // run 系统：在当前帧内执行一次，不等待异步任务完成。
-    w.run(setup_dart_launch, ground).await;
-    // 给地面下的 `GROUND_DENSE` 子节点生成静态三角网格碰撞体。
-    w.run(
-        setup_collision,
-        (
-            ground,
-            //PreciousCollision 碰撞组件：按名字指定的节点排队生成碰撞体。
-            // 这里给 `GROUND_DENSE` 子节点生成静态三角网格碰撞体。
-            PreciousCollision(HashMap::from([(
-            "GROUND_DENSE".to_string(),
-            static_trimesh(),
-            )])),
-        ),
-    )
-    .await; // .await 等待碰撞体生成完成
+    // 给地面下的 `GROUND_DENSE` 系列节点生成静态三角网格碰撞体。
+    // 【修改】RMUC.glb 的地面并非单个节点，而是被导出成 26 个重名节点
+    //（GROUND_DENSE、GROUND_DENSE.001 … .025）。setup_collision 现按"精确名或 `名.后缀`"
+    // 匹配，故这一条表项即可覆盖全部地面分块，不会再出现"看得见却不挡车"的地面。
+    // 【修改】`setup_collision` 现在返回 Result：构造表里声明了却一个都没匹配上的节点名
+    // 会被列出。换了地图资源（GROUND.glb → RMUC.glb）后如果名字对不上，这里会直接报出来，
+    // 而不是等车从地面掉下去才发现。
+    if let Err(error) = w
+        .run(
+            setup_collision,
+            (
+                ground,
+                //PreciousCollision 碰撞组件：按名字指定的节点排队生成碰撞体。
+                // 这里给 `GROUND_DENSE`（含 `.001`~`.025` 各分块）生成静态三角网格碰撞体。
+                PreciousCollision(HashMap::from([(
+                "GROUND_DENSE".to_string(),
+                static_trimesh(),
+                )])),
+            ),
+        )
+        .await
+    {
+        error!("ground collision setup failed: {error}");
+    }
     // 等这些碰撞体真正建好，后续机器人才能可靠地落在地面上。
     colliders_ready(&w, ground).await;
 
@@ -204,25 +205,8 @@ async fn load_scene(w: AsyncWorld) {
         .await;
     w.run(setup_outposts, outpost).await;
 
-    // 科技核心：装配成可被击中/夺取的实体；`setup_tech_core` 需要 InstanceId 才能按名定位内部节点。
-    let tech_core = w.spawn(scene("TECH_CORE.glb"), TechCoreRoot).await;
-    w.run(
-        setup_tech_core,
-        (tech_core, instance_of(&w, tech_core).await),
-    )
-    .await;
-    w.run(
-        setup_collision,
-        (
-            tech_core,
-            PreciousCollision(HashMap::from([("GROUND".to_string(), static_trimesh())])),
-        ),
-    )
-    .await;
-    colliders_ready(&w, tech_core).await;// 等待科技核心碰撞体生成完成
-
-    // 能量机关（Power Rune）：静态刚体；`CollisionMargin(0.001)` = 0.001 m 碰撞余量
-    //（越小越贴合、越不易"悬空"）；`Restitution::ZERO` 弹性为 0（打上去不反弹）。
+    // 能量机关：静态刚体；`CollisionMargin(0.001)` = 0.001 m 碰撞余量（越小越贴合）；
+    // `Restitution::ZERO` 弹性为 0（打上去不反弹）。
     let power_rune = w
         .spawn(
             scene("POWER.glb"),
@@ -240,21 +224,24 @@ async fn load_scene(w: AsyncWorld) {
     )
     .await;
     // 能量机关的碰撞体由 `power_rune_collision` 逐个命名节点给出（见文件末尾）。
-    w.run(
-        setup_collision,
-        (power_rune, PreciousCollision(power_rune_collision(layers))),
-    )
-    .await;
+    if let Err(error) = w
+        .run(
+            setup_collision,
+            (power_rune, PreciousCollision(power_rune_collision(layers))),
+        )
+        .await
+    {
+        error!("power rune collision setup failed: {error}");
+    }
     colliders_ready(&w, power_rune).await;
 
-    // Robots last, so they can never become dynamic over an empty world.
     // 中文：机器人放最后，保证它们绝不会在"空世界"上变成动态刚体（否则会掉出地板）。
     // 玩家车：`Infantry::new(红方, 三号步兵配置)` + `Controlled`（本机操控标记）。
     let player = w
         .spawn(
             scene("vehicle.glb"),
             (
-                Transform::from_xyz(0.0, 1.0, 0.0),
+                Transform::from_xyz(-6.0, 1.0, -4.0),
                 Infantry::new(Team::Red, INFANTRY_THREE_CONFIG),
                 Controlled, // 本机操控标记
             ),
@@ -283,7 +270,7 @@ async fn load_scene(w: AsyncWorld) {
                 Transform::from_xyz(2.0, 1.0, 1.0),
                 Infantry::new(Team::Blue, HERO_ROBOT_CONFIG),   // infantry表示英雄机器人配置
                 SlapperInfantry,//slapperInfantry 表示"可被 Tab 选中操控的 AI 车"
-                ActiveSlapper,//ActiveSlapper 表示"启动时默认选中的那台可操控车"
+                
             ),
         )
         .await;
@@ -300,8 +287,9 @@ async fn load_scene(w: AsyncWorld) {
             (
                 Transform::from_xyz(-7.0, 0.25, -5.0),
                 Infantry::new(Team::Blue, INFANTRY_THREE_CONFIG),
-                //Spinning,// 表示"闲置时绕 Y 轴匀速自转"
+                Spinning,// 表示"闲置时绕 Y 轴匀速自转"
                 SlapperInfantry, // 表示"可被 Tab 选中操控的 AI 车"
+                ActiveSlapper,//ActiveSlapper 表示"启动时默认选中的那台可操控车"
             ),
         )
         .await;
@@ -312,7 +300,6 @@ async fn load_scene(w: AsyncWorld) {
 }
 
 /// 中文：每个能量机关靶位都生成"体素化"碰撞体，这样打在旋转臂上的命中也能被检测到。
-///
 /// 返回值是 `setup_collision` 需要的"节点名 → 碰撞构造指令"表；键名必须与 POWER.glb
 /// 里的节点名逐字一致。靶位用体素而非三角网格：三角网格碰撞体只适用于静态物体，
 /// 而这些靶会随机关转动，故改用体素化的动态碰撞体。

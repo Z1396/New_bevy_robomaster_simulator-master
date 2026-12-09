@@ -190,44 +190,207 @@
 通过开放核心能力，希望为社区提供一个可靠的起点，让更多战队能够在此基础上进行验证、扩展与创新。
 
 * **作者**：Z1396
-### 【新增】跨机器局域网部署/代码注释
+### 【跨机器局域网部署】仿真跑 Windows 笔记本、视觉跑 Linux NUC
 
-> **以下内容为新增**（原有章节未改动）。
+> 适用场景：NUC（或小电脑）跑不动仿真，于是把仿真搬到笔记本上跑，
+> 通过网络把**图像 + 位姿**喂给 NUC 上的视觉程序，NUC 再把**云台指令**发回来。
+> 两台机器在同一局域网即可，不需要共享内存。
 
-仿真与视觉程序可以分别跑在两台机器上，只要处于同一局域网即可对接，无需共享内存。
+#### 一、链路与端口（**方向千万别搞反**）
 
-Talos IPC 默认就使用**网络转发**通道，因此跨机器场景开箱即用；同机 Linux 调试仍可退回原来的共享内存方式（两种实现同时保留，由环境变量在运行时二选一）。对端需运行 Linux 侧的 `talos_ipc_bridge`。
+| 方向        | 协议   | 端口            | 承载内容                                          |
+| --------- | ---- | ------------- | --------------------------------------------- |
+| 仿真 → NUC  | UDP  | **9571**      | 位姿 / 底盘观测 / 真值 / 相机参数 / 运行状态 / 心跳 / 图像同步包    |
+| 仿真 → NUC  | TCP  | **9572**      | JPEG 图像流（1440×1080，质量 80，约 61 KB/帧）           |
+| NUC → 仿真  | UDP  | **随机高位端口** ⚠ | 云台指令（含开火建议）                                   |
 
-**环境变量**
+⚠ **最容易踩的坑（没有之一）**：仿真端收云台指令的 socket 绑的是**系统随机分配的端口**
+（`UdpSocket::bind(("0.0.0.0", 0))`），**不是 9571**。
+所以 NUC 端的桥**绝不能**写死"发往 `仿真机IP:9571`"，
+必须先用 `recvfrom()` 拿到仿真发包时的**源地址**，再往那个地址回包。
 
-| 变量 | 取值 | 默认 | 说明 |
-|------|------|------|------|
-| `TALOS_IPC` | `net` / `shm` | `net` | 通道选择。`net` 走网络转发（可跨机器），`shm` 走原 memmap 共享内存（仅同机） |
-| `TALOS_IPC_REMOTE` | IP 地址 | `192.168.2.200`（可自己修改只要两端都在一个局域网内） | 网络模式下对端（视觉程序所在 NUC）的 IP |
+> 这个坑的表现特别有迷惑性：**图像和位姿一切正常，但云台永远不动**——
+> 因为仿真其实在监听另一个端口，你的指令全打到了没人听的 9571 上。
 
-**通信端口**
+#### 二、启动顺序
 
-| 协议 | 端口 | 用途 |
-|------|------|------|
-| UDP | 9571 | 位姿 / 底盘观测 / 真值 / 相机参数 / 运行状态 / 心跳，并接收云台指令回传 |
-| TCP | 9572 | JPEG 图像流（1440×1080，质量 75，断线后每 500ms 自动重连） |
+1. **先启动 NUC 端的 `talos_ipc_bridge`**（要先监听 TCP 9572 与 UDP 9571）。
+2. **再启动 Windows 上的仿真。**
 
-**使用示例**
+顺序反过来最终也能连上（仿真会每 150 ms 自动重连一次），
+但先起桥能立刻连上，也避免开局几秒的位姿被丢在没人监听的端口上。
 
-Windows（PowerShell）指定对端 IP 后启动：
+#### 三、环境变量
+
+| 变量                  | 取值             | 默认              | 说明                                                    |
+| ------------------- | -------------- | --------------- | ----------------------------------------------------- |
+| `TALOS_IPC`         | `net` / `shm`  | **`net`**       | 通道选择。`net` = 网络转发（可跨机），`shm` = memmap 共享内存（仅同机 Linux） |
+| `TALOS_IPC_REMOTE`  | IP 地址          | `192.168.2.200` | **必须改成你 NUC 的真实 IP**，否则连不上                            |
+| `TALOS_NET_PERF`    | `1`            | 未设置（关闭）        | 设为 `1` 时每帧打印 `[image_perf]` 各段耗时，用于调延迟                |
+
+> `net` 是默认值，**不需要**显式设置；`talos` 也是默认编译 feature，
+> 所以直接 `cargo run --release` 就是跨机网络模式。
+
+#### 四、逐步执行
+
+**第 1 步 · 确认两边 IP 互通**
+
+```bash
+# NUC 上查自己的 IP
+ip a | grep inet
+```
 
 ```powershell
-$env:TALOS_IPC_REMOTE = "192.168.1.100"（可自己修改只要两端都在一个局域网内）
+# Windows 上查自己的 IP，并测试能否到达 NUC
+ipconfig
+ping 192.168.1.100          # 换成你的 NUC IP
+```
+
+**第 2 步 · NUC 端启动桥（监听 9571 / 9572）**
+
+确认它真的在监听（这一步能挡掉一半的"跑不起来"）：
+
+```bash
+sudo ss -lntup | grep -E '9571|9572'
+# 期望看到 udp 9571 与 tcp 9572 两行
+```
+
+**第 3 步 · Windows 防火墙放行**
+
+TCP 9572 是仿真主动外连，一般不用管；但 **NUC 回包是入站 UDP，打到随机端口**，
+很可能被 Windows 防火墙拦掉 —— 这正是"图像正常但云台不动"的另一个常见原因。
+
+```powershell
+# 以管理员身份运行，把路径换成你的 daedalus.exe
+New-NetFirewallRule -DisplayName "Daedalus Talos UDP In" `
+  -Direction Inbound -Protocol UDP -Action Allow `
+  -Program "C:\path\to\target\release\daedalus.exe"
+```
+
+**第 4 步 · 启动仿真**
+
+```powershell
+$env:TALOS_IPC_REMOTE = "192.168.1.100"   # ← 换成你的 NUC IP
 cargo run --release
 ```
 
-Linux 同机调试，退回共享内存：
+Linux 同机调试想退回共享内存时：
 
 ```bash
 export TALOS_IPC=shm
 cargo run --release
 ```
 
-两端需使用一致的协议版本（魔数 `0x54414C06`，版本 `1`）。
+#### 五、怎么确认它真的通了
+
+启动后看控制台这几条日志：
+
+| 日志                                                     | 含义                                   |
+| ------------------------------------------------------ | ------------------------------------ |
+| `talos ipc: net mode -> 192.168.1.100 (udp 9571, tcp 9572)` | ✅ 已切到网络模式，且**远端 IP 是你填的那个**——先核对这行 |
+| `talos-net: image stream connected to 192.168.1.100:9572`   | ✅ TCP 图像流已连上                         |
+| `talos-net: image connect failed: ..., retrying`            | ❌ 连不上（每 2 秒一条）→ 查 IP、桥是否在听 9572      |
+| `talos-net: image stream error: ..., reconnecting`          | ⚠ 发着发着断了 → 查 NUC 是否卡死/网线             |
+
+想要逐帧耗时数据（判断是否掉帧、编码是否变慢）：
+
+```powershell
+$env:TALOS_NET_PERF = "1"
+$env:TALOS_IPC_REMOTE = "192.168.1.100"
+cargo run --release
+# 每帧输出：[image_perf] capture=..ms, jpeg_encode=..ms, tcp_send=..ms, total_pipeline=..ms
+```
+
+#### 六、排错表
+
+| 现象                                       | 最可能的原因                                                    | 怎么查                                                  |
+| ---------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------- |
+| 一直打印 `image connect failed`               | ① `TALOS_IPC_REMOTE` 填错或没填（默认 `192.168.2.200`）；② NUC 桥没启动；③ **9572 端口被别的程序占了** | 看启动日志里 `net mode ->` 后面那个 IP；NUC 上 `ss -lntup` 确认 9572 真的在 LISTEN |
+| **9572 被别的程序占用**（桥死活监听不上）            | IDE / 开发工具会随机监听高位端口，正巧撞上 9572（实测某 IDE 就占过）                                        | Windows：`Get-NetTCPConnection -LocalPort 9572 -State Listen`；Linux：`ss -lntup \| grep 9572`。占用就换端口或关掉那个程序 |
+| 图像通了，但**云台不动**                           | 桥把指令写死发到了 `仿真机IP:9571`，而仿真监听的是**随机端口**                   | 桥必须用 `recvfrom()` 的源地址回包                             |
+| 图像通了、指令也发了，仿真还是不动                        | Windows 防火墙拦了入站 UDP 回包                                    | 临时 `Set-NetFirewallProfile -DisabledInterfaceAliases` 试，或加放行规则 |
+| 一开始有图，几秒后卡住不动                            | 桥（NUC 侧）停止读取 TCP，发送缓冲憋满                                   | 看有没有 `image stream error`；查 NUC 进程是否还活着               |
+| 画面颜色红蓝反了                                 | Talos `IpcInput` 里还留着 `RGB2BGR`，而仿真侧 `IMAGE_ENCODE_FORMAT` 仍为 `Rgb`（两者必须配对） | 在 Talos 删掉 `cvtColor` 后，把 `net_ipc.rs` 里 `IMAGE_ENCODE_FORMAT` 改回 `Bgr` |
+| Windows 上设了 `TALOS_IPC=shm` 却连不上           | shm 是 Linux memmap 实现，Windows 跨机请用 `net`                  | 不要设 `TALOS_IPC`，或明确设为 `net`                           |
+
+#### 七、协议要点（给写桥 / 排查的人）
+
+* 魔数 `0x54414C06`，版本 `1`，全链路**小端**，结构体直接 memcpy。
+* UDP 包 = 32 字节包头 + 载荷；TCP 图像帧 = 40 字节帧头 + JPEG 字节。
+* **图像与位姿必须按 `frame_seq` 配对**：图像走 TCP 会跳帧，位姿走 UDP 每帧必发，
+  直接"最新位姿配最新图像"会引入最多 `跳帧数 × 帧周期` 的误差（60fps 跳 2 帧 ≈ 33 ms）。
+  每帧图像完整发出后，仿真会补发一个 `PKT_TYPE_IMAGE_SYNC(9)`（载荷 = 该帧 `frame_seq` + `timestamp_ns`），
+  桥应缓存最近若干帧位姿，收到 sync(seq=X) 后**只用 seq==X 的位姿**配图像 X。
+
+**包类型取值**
+
+| `pkt_type` | 含义                        | 通道             |
+| ---------- | ------------------------- | -------------- |
+| 1          | 位姿（odom/gimbal/muzzle/camera） | UDP            |
+| 2          | 底盘观测                      | UDP            |
+| 3          | 真值批次                      | UDP            |
+| 4          | 相机参数                      | UDP（每秒重发一次）    |
+| 5          | 运行状态                      | UDP            |
+| 6          | 心跳                        | UDP（≥10 Hz）    |
+| 7          | 云台指令                      | UDP（NUC → 仿真）  |
+| 8          | 图像                        | TCP            |
+| 9          | **图像同步（seq 配对用）**         | UDP            |
+
+#### 八、没有桥也能自测：链路探测脚本
+
+仓库附带 `tools/talos_bridge_probe.py`，它可以**冒充一个桥**——监听 9571/9572，
+打印收到的每一帧图像的序号、体积、帧率，以及位姿包，并可回发一条云台指令验证回程。
+在还没接真桥、或怀疑"到底谁没发数据"时，先用它定位。
+
+```bash
+# NUC 上（或任意一台机器）跑，Windows 端把 TALOS_IPC_REMOTE 指向它
+python3 tools/talos_bridge_probe.py --send-gimbal-cmd
+```
+
+#### 九、不用 NUC 也能自测：本机自环
+
+在还没接真桥、或想确认"到底是不是仿真端的问题"时，可以让**仿真连自己**：
+探测脚本冒充桥，绑在本机某个网卡 IP 上，仿真把 `TALOS_IPC_REMOTE` 指向同一个 IP。
+这样不需要第二台机器，就能验证仿真端的图像/位姿/同步包/回程是否都正常。
+
+```bash
+# 1) 先起探测脚本（绑到本机某张网卡的 IP，别用 127.0.0.1，见下方说明）
+python tools/talos_bridge_probe.py --host 192.168.2.100 --send-gimbal-cmd --duration 30
+```
+
+```powershell
+# 2) 另开一个终端，让仿真连自己
+$env:TALOS_IPC_REMOTE = "192.168.2.100"
+cargo run --release
+```
+
+**一个健康的结果长这样**（1440×1080 / q80，本机千兆回环实测）：
+
+```
+--- 帧 3436 帧（110.6 fps，共 208.1 MB，跳号 15，坏帧 0）---
+    UDP 包：POSE=17265, CHASSIS_OBS=3453, GROUND_TRUTH=3540,
+            CAMERA_INFO=22, RUNTIME_STATE=1, HEARTBEAT=5, IMAGE_SYNC=3436
+    仿真 publisher 源地址：192.168.2.100:53409  ← 云台指令必须回这里
+    仿真 sync 源地址：192.168.2.100:53410
+```
+
+怎么读这几行：
+* **坏帧 0** —— 每帧 JPEG 都以 `FF D8` 开头且长度与帧头声明一致，说明 TCP 字节流没被写坏；
+* **跳号 15 / 3436（约 0.4%）** —— 编码跟不上时只会丢极少数帧，属于正常；
+* **`IMAGE_SYNC` 数量应当等于图像帧数**（上面都是 3436）—— 它是"图像-位姿配对"的信号，对不上说明配对会错位；
+* **`POSE` ≈ 图像帧数 × 5**（odom / gimbal / muzzle / camera / 底盘观测）；
+* **`CAMERA_INFO` 每秒重发一次**，所以长时间采样下它远小于帧数是正常的；
+* **`publisher` 源端口是随机的**（示例里 53409，**不是 9571**）—— 这正是第一节强调的那个坑，桥必须回这个端口。
+
+自环时看到 `image stream error: ... (os error 10053), reconnecting` 是**正常的**：
+那是探测脚本 `--duration` 到期主动断开，仿真随即重连，不是故障。
+
+#### 十、自环时的三个实操坑
+
+| 坑 | 现象 | 解决 |
+| --- | --- | --- |
+| **不能用 `cargo build` 后直接双击/执行 exe** | `error while loading shared libraries: ... api-ms-win-crt...dll`，或 `bevy_dylib-*.dll => not found` | 项目开了 bevy 的 `dynamic_linking`，`bevy_dylib` 与 `std` 都是 DLL，**只有 `cargo run` 会把它们的搜索路径配好**。一律用 `cargo run --release` |
+| **多网卡要用 `--host` 指定** | 探测脚本显示"还没收到" | 机器上同时有以太网 / WiFi / VirtualBox 网卡时，别的程序可能占着 `127.0.0.1:9572`（IDE 常干这事）。用 `ipconfig` 挑一个真实网卡 IP，探测脚本用 `--host` 绑它，仿真也连它 |
+| **回程要开自瞄才看得出效果** | 日志一直打印 `本窗口自瞄未开启（process_subscription 0 帧被调度）` | 云台指令回程默认不参与调度。按 **F5** 打开自瞄订阅开关，再看 `auto-aim cmd rate` 是否变成非 0 |
 
 ---

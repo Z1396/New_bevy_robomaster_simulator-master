@@ -1,12 +1,9 @@
 //! 装甲标记点：每块装甲上供视觉识别用的 4 个点（顶点）。
-//!
 //! 游戏语言：视觉程序要从相机画面里认出装甲板及其朝向，靠的就是这块装甲上固定的 4 个角点。
 //! 本模块把模型网格里的那 4 个顶点读出来，装进组件供其它系统使用。
-//!
 //! 协作者：`extract_vertices`（定义在 construct.rs）负责"取全部顶点"；本模块的
 //! `extract_markers` 在其之上加一条硬约束——顶点数**必须**正好是 4。
 //! construct.rs 的 `process_marker` 会调用它来生成标记数据。
-//!
 //! 新手阅读顺序：很短——先看 `MarkerData`，再读 `extract_markers`。
 
 use crate::robomaster::prelude::extract_vertices;

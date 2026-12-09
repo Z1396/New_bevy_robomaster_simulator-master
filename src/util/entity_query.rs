@@ -1,22 +1,16 @@
 //! 层级查询工具：按**实体名字**在父子树里找节点。全项目最常用的自制工具之一。
-//!
 //! 背景问题：Bevy 的实体只有 ID，没有名字查询的原生接口。而本项目加载的车辆/装甲模型是
 //! 深层的父子实体树，节点靠 `Name` 组件（如 "GIMBAL"、"ARMOR"、"L_L_RED"）区分。要在树里
 //! 精确定位某个节点，需要"从根出发、一层层往下、按名字过滤"的遍历。
-//!
 //! 本文件提供两样东西：
 //! 1. `HierarchyQuery`：自制 `SystemParam`。写进系统函数参数里就能用，一次提供"父查询、
 //!    子查询、名字查询"三张表，避免每个系统各自声明一堆 `Query`；
 //! 2. `query!` 宏：把"名过滤链"写成一条读起来像路径的表达式，例如
 //!    `query!(root_query, .."ARMOR")` 表示"从 root_query 的结果里，取名字以 ARMOR 结尾的子节点"。
-//!
 //! 使用范式（真实例子见 `robomaster/armor/construct.rs`、`setup.rs`）：
-//! ```ignore
 //! let root_query = query.of(root).flatten();          // 从 root 起步，固化成可复用的迭代器
 //! let armor = query!(root_query, .."ARMOR")?;         // 取恰好一个"名字以 ARMOR 结尾"的节点
 //! let iter = query.of(root).any().exact("VEHICLE").flatten(); // 链式写法
-//! ```
-//!
 //! 关键机制：`Hierarchy` 枚举是**惰性**的——每个链式方法只是包一层新的迭代器适配器，
 //! 真正遍历发生在最后取值（`one()`）或手动 `into_iter()` 时。`Epilogue` 变体代表"结果为空"，
 //! 让后续取值安全地短路（`one()` 返回 None），无需 panic。
@@ -29,8 +23,6 @@ use bevy::ecs::system::SystemParam;
 use bevy::ecs::system::lifetimeless::Read;
 // Entity / Query / ChildOf / Children / Name 等常用类型都在 prelude。
 use bevy::prelude::*;
-// 本地 exact crate（crates/exact）的两个扩展 trait：给迭代器提供 `exact::<N>()`（"恰好 N 个"）与 `into_single()`。
-use exact::{ExactExt, ExactOneExt};
 // `Empty<Entity>` 类型与 `empty()` 构造函数：零成本、零分配的空迭代器。
 use std::iter::{Empty, empty};
 
@@ -291,15 +283,20 @@ impl<'q, 'w, 's, IterType: HierarchyIter> Hierarchy<'q, 'w, 's, IterType> {
     }
 
     /// 取"**恰好一个**"实体并结束链，返回 `Option<Entity>`。
-    /// - `lazy.exact::<1>()`：来自 exact crate，要求迭代器恰好产出 1 个元素，否则返回 Err；
-    /// - `.ok()`：把 `Result` 转成 `Option`（Err 丢弃）；
-    /// - `.into_single()`：从"恰好一个"的结果里取出那个唯一的实体。
-    /// 因此 0 个或多个都会得到 `None`；`Epilogue` 也直接返回 `None`。
+    /// 手写"恰好一个"：先取第一个，再确认后面没有第二个；
+    /// 0 个或多个都会得到 `None`；`Epilogue` 也直接返回 `None`。
     #[must_use]
     #[inline]
     pub fn one(self) -> Option<Entity> {
         match self {
-            Hierarchy::Prologue { lazy, .. } => lazy.exact::<1>().ok().into_single(),
+            Hierarchy::Prologue { lazy, .. } => {
+                let mut iter = lazy;
+                let first = iter.next()?;
+                if iter.next().is_some() {
+                    return None;
+                }
+                Some(first)
+            }
             Hierarchy::Epilogue => None,
         }
     }

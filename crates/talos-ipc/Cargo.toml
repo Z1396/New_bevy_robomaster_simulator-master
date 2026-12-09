@@ -5,9 +5,10 @@ edition = "2024"
 
 [dependencies]
 memmap2 = { version = "0", optional = true }
-image = { version = "0", default-features = false, features = ["jpeg"], optional = true }
+jpeg-rusturbo = "0.9.2"
 
 [features]
 default = ["memmap2", "net"]
 # net: 网络转发（UDP 元数据 + TCP JPEG 图像流），对接 talos_ipc_bridge
-net = ["dep:image"]
+# 图像编码自 jpeg-rusturbo（纯 Rust SIMD，原生 BGR 输入），不再依赖 image crate。
+net = []

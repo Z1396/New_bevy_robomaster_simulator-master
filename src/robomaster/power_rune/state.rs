@@ -1,16 +1,13 @@
 //! 能量机关的激活状态机（本组最核心的文件）：把"子弹打中靶位"和"时间流逝"翻译成
 //! 机关的激活 / 失败 / 复位，并向外输出每个靶位该显示成什么样子。
-//!
 //! 顶层状态 `MechanismState` 有 4 个：
 //! - `Inactive`：未激活，倒计时 `INACTIVE_WAIT` 秒后自动进入激活流程；
 //! - `Activating`：正在激活，内部又分小机关单阶段 / 大机关"主靶-副靶"两阶段（见 `ActivationRound`）；
 //! - `Activated`：已激活，保持 `ACTIVATED_HOLD` 秒后回到未激活；
 //! - `Failed`：激活失败，停留 `FAILURE_RECOVER` 秒后回到未激活。
-//!
 //! 两条驱动路径：
 //! - `tick(delta_secs, rng)`：每帧按时间推进（由 rune.rs 调用），返回粗粒度 `RuneTransition`；
 //! - `hit(target, rng)`：每次命中时调用（由 collision.rs 调用），返回命中结果 `RuneHitOutcome`。
-//!
 //! 计时约定：所有 `remaining` 字段都是"剩余秒数"；`expire_after` 负责递减并在归零时报告到期；
 //! `tick_two_timers` 同时推进"全局超时"与"当前阶段超时"两个计时器，谁先到就触发谁。
 //! 规则概要——小机关：随机点亮 1 个靶，打中即点亮下一个，5 个全亮即激活；

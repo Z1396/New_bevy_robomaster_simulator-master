@@ -1,11 +1,9 @@
 //! 能量机关命中判定：子弹打到靶位时，把"第几个靶位被打中"交给状态机处理。
-//!
 //! 本文件与 `src/robomaster/armor/collision.rs` 是"同一个套路"——注册一个**观察者**响应
 //! 物理引擎发出的碰撞事件。关于"观察者 vs 系统"的区别，armor/collision.rs 的文件头已详解，
 //! 这里不重复。两处只有两点不同，新手可对比着看：
 //! 1. 这里监听 `CollisionEnd`（两个碰撞体"结束接触"时触发），armor 那边用 `CollisionStart`；
 //! 2. 这里命中后要把这颗子弹"消费掉"——同一颗子弹最多只记一次命中，并禁止它再次触发。
-//!
 //! 数据流：`CollisionEnd` 事件 → 找出子弹实体 → 沿父子链找到挂了 `RuneIndex` 的靶位节点
 //! → 调用 `MechanismState::hit`（state.rs）算出命中结果 → 触发 `RuneHit` 事件；
 //! 若结果表示"机关已激活"，再补发一个 `RuneActivated` 事件供其他模块响应。
@@ -13,18 +11,29 @@
 use crate::robomaster::power_rune::common::RuneHitOutcome;
 use crate::robomaster::power_rune::rotation::PowerRuneRotation;
 use crate::robomaster::power_rune::rune::PowerRuneMechanism;
-use avian3d::prelude::{CollisionEnd, CollisionEventsEnabled};
+use avian3d::prelude::{CollisionEnd, CollisionEventsEnabled, SweptCcd};
 use bevy::prelude::{
     ChildOf, Commands, Component, Entity, EntityEvent, On, Query, ResMut, Resource, Update, With,
 };
 use std::collections::HashSet;
 
 /// 子弹标记组件。空的 struct（即"标记组件"）：只用来回答"这个实体是不是子弹"。
-/// `#[require(CollisionEventsEnabled)]` 是 Bevy 的"必需组件"语法：任何实体一旦插入
-/// `Projectile`，引擎会自动补上 `CollisionEventsEnabled`；没有它物理引擎不会给该实体
-/// 发出碰撞事件。注意 armor/collision.rs 的子弹也复用了这个类型（跨文件契约）。
+/// `#[require(...)]` 是 Bevy 的"必需组件"语法：任何实体一旦插入 `Projectile`，引擎会自动
+/// 补上括号里的组件；没有 `CollisionEventsEnabled` 物理引擎不会给该实体发出碰撞事件。
+/// 注意 armor/collision.rs 的子弹也复用了这个类型（跨文件契约）。
+/// 【修改】额外要求 `SweptCcd`：开启**扫掠式连续碰撞检测**（swept CCD），防止子弹穿模。
+/// 为什么必须显式开：avian 的文档写明 swept CCD 是 **opt-in**（默认只启用"推测碰撞"
+/// speculative collision，它对高速薄物体只是缓解，并不保证不穿透）。而本项目的弹丸
+/// 25 m/s（`config.toml` 的 `projectile.speed`）、物理步长 120Hz，每步要走约 0.21 m，
+/// 远大于装甲板与靶位的厚度——离散地逐步检测会直接穿过去（tunneling），命中就漏计了。
+/// ⚠ 升级 avian 0.7 → 0.8 时**必须改这里**：
+/// 当前（0.7）`SweptCcd` 的字段 `include_dynamic` **默认 `true`**，已含动态刚体，
+/// 所以写 `#[require(CollisionEventsEnabled, SweptCcd)]` 就够了。
+/// 而 0.8 把这个默认值改成了"**只对静态与运动学物体做扫掠**"，动态刚体（车辆、独立靶标）
+/// 不再自动纳入，必须显式写成
+/// 漏改的话子弹会重新穿过车辆与靶标，而且**没有任何报错**——只表现为"命中率莫名其妙变低"。
 #[derive(Component)]
-#[require(CollisionEventsEnabled)]
+#[require(CollisionEventsEnabled, SweptCcd)] //SweptCcd：开启扫掠式连续碰撞检测，防止子弹穿模。
 pub struct Projectile; // 子弹标记组件
 
 /// 已"消费"子弹的去重集合：记录哪些子弹已经处理过命中，避免同一颗子弹重复计数。
@@ -194,5 +203,96 @@ impl bevy::app::Plugin for PowerRuneCollisionPlugin {
         app.init_resource::<ConsumedRuneProjectiles>()
             .add_systems(Update, cleanup_consumed_rune_projectiles)
             .add_observer(handle_rune_collision);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 锁住"子弹要开连续碰撞检测"这条约定。
+    //! 为什么需要：弹丸 25 m/s（`config.toml` 的 `projectile.speed`）、物理 120Hz
+    //! （`physics.fixed_hz`），每步要走约 0.21 m，远大于装甲板与靶位的厚度。
+    //! 逐步离散检测会直接穿过去（tunneling），命中就被漏计了。
+    //! ⚠ 关于本模块能验证到什么程度：avian 的 swept CCD 只遍历
+    //! `contact_graph.entities_colliding_with(entity)`，也就是**依赖 broad phase 先把碰撞对
+    //! 捕捉进来**（靠速度扩展的 AABB）。因此它缓解穿模，但不保证任意极端速度下都不穿透——
+    //! 实测 120 m/s 配 60Hz 步进（每步 2 m）时仍会穿过 4 cm 厚的靶。
+    //! 所以这里只断言"组件真的挂上了"与"慢速下碰撞本身是通的"，
+    //! 极端工况是否够用请以实机为准。
+    use super::Projectile;
+    use avian3d::prelude::*;
+    use bevy::{prelude::*, time::TimeUpdateStrategy};
+    use std::time::Duration;
+
+    /// 最小物理世界（手动步进，不依赖真实时钟）。`step` 是每次 `update()` 推进的秒数。
+    fn physics_app(step: f64) -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            PhysicsPlugins::new(Update),
+        ))
+        .insert_resource(Gravity(Vec3::ZERO))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(step)));
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    /// 让一颗子弹从 x=-1 朝 +X 飞，返回若干步之后的 x 坐标。
+    /// 薄靶中心在原点；`cuboid` 的参数是**半尺寸**，故 0.02 表示 4 cm 厚的板。
+    fn fly_into_thin_target(speed: f32, steps: usize, step: f64) -> f32 {
+        let mut app = physics_app(step);
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(0.02, 2.0, 2.0),
+            Position(Vec3::ZERO),
+            Mass(1000.0),
+        ));
+        let projectile = app
+            .world_mut()
+            .spawn((
+                Projectile,
+                RigidBody::Dynamic,
+                Collider::sphere(0.0085), // 17 mm 弹丸
+                Mass(0.0032),
+                Position(Vec3::new(-1.0, 0.0, 0.0)),
+                LinearVelocity(Vec3::X * speed),
+            ))
+            .id();
+        for _ in 0..steps {
+            app.update();
+        }
+        app.world().get::<Position>(projectile).unwrap().x
+    }
+
+    /// 最关键的一条：`Projectile` 必须自动带上 `SweptCcd`（靠 `#[require]`）。
+    /// 这条挂了，下面所有防穿模的期望都无从谈起。
+    #[test]
+    fn projectile_automatically_gets_swept_ccd() {
+        let mut world = World::new();
+        let projectile = world.spawn(Projectile).id();
+        // 只断言"组件真的挂上了"：具体过滤方式在 0.7/0.8 下表达不同
+        //（0.7 是 `include_dynamic` 字段，0.8 是 `CcdFilter`），断言到字段会跨版本失效。
+        assert!(
+            world.get::<SweptCcd>(projectile).is_some(),
+            "Projectile 应当自动带上 SweptCcd，否则高速弹丸会穿模"
+        );
+        assert!(
+            world.get::<CollisionEventsEnabled>(projectile).is_some(),
+            "CollisionEventsEnabled 不能丢，否则收不到碰撞事件"
+        );
+    }
+
+    /// 基线：慢速子弹会被薄靶挡住（证明这个最小环境里碰撞是通的，
+    /// 免得将来 CCD 真失效时，误以为是测试环境整体坏了）。
+    #[test]
+    fn slow_projectile_is_stopped_by_the_thin_target() {
+        let x = fly_into_thin_target(2.0, 200, 1.0 / 60.0);
+        assert!(
+            x < 0.0,
+            "慢速子弹应当停在靶前，实际飞到了 x={x}（碰撞检测整体失效？）"
+        );
     }
 }

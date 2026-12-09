@@ -6,8 +6,6 @@ present_mode = "auto_no_vsync" # 渲染呈现模式；auto_no_vsync关闭垂直�
 # 可选值：auto_vsync(开启vsync锁60帧)、auto_no_vsync(关闭vsync)、fifo/fifo_relaxed/mailbox/immediate（Vulkan底层呈现模式）
 
 [debug]
-egui = true        # 开启Egui调试UI界面，开启会大幅掉帧，默认关闭
-inspector = true        # Bevy实体检视器，查看场景物体组件，耗性能，关闭后性能提升
 diagnostics = true  # 控制台输出FPS、帧耗时等性能诊断信息（你日志里bevy_diagnostic就是这个输出）
 
 [preview]
@@ -18,58 +16,107 @@ enabled = true      # 屏幕预览相机开关；true=窗口显示画面；false
 # error: Out of Memory），阴影贴图是最大开销项；需要阴影时再手动打开。
 shadows = false             # 阴影渲染开关，阴影显存开销巨大，战车场景容易爆显存，这里开启
 main_camera_fxaa = true     # 主预览相机FXAA快速抗锯齿，画面边缘减少锯齿，开销低
-metalfx_temporal = true     # macOS专用MetalFX时间缩放，Windows/Linux直接忽略该配置
-metalfx_frame_generation = false # macOS帧插补，非macOS平台无效
-metalfx_scale = 2.0         # MetalFX超分缩放倍率，仅macOS生效
 illuminance = 500.0         # 全局光照亮度，单位lux，控制场景整体明暗
 
 [capture.color]
 width = 1440    # 仿真采集RGB图像宽度，传给Talos图像链路
-height = 1080   # 仿真采集RGB图像高度，1440×1080，就是你崩溃时4.6M图像buffer来源
-
-[capture.depth]
-width = 1280    # 深度图宽度，用于生成Livox点云
-height = 720    # 深度图高度
-near = 0.1      # 深度相机近裁剪面，小于0.1m物体不渲染深度
-far = 80.0      # 深度相机远裁剪面，超过80m无深度信息
-
-[livox_ros]
-enabled = true          # Livox雷达仿真开关，开启后发布点云
-frame_id = "camera_link"# ROS坐标系frame_id，点云消息头坐标系
-publish_freq = 10.0     # 点云发布频率，10Hz
-points_per_second = 400000 # 每秒输出点云点数40万
-line_num = 20           # 雷达扫描线数，模拟Livox多线雷达
-tag_default = 0         # 点云默认标签值
-intensity_default = 1000.0 # 点云默认反射强度
+height = 1080   # 仿真采集RGB图像高度，1440×1080；bridge 会校验该尺寸
 
 [physics]
 fixed_hz = 120.0        # 物理固定迭代频率，120Hz，独立于渲染帧率
-substep_count = 8       # 每次物理tick的子迭代步数；步数越高物理越稳定，CPU开销变大
+substep_count = 4       # 每次物理tick的子迭代步数；弹丸已开 SweptCcd 防穿透，4 步已足够接触稳定，比 8 省约 40% 物理 CPU
 
 [vehicle]
-rotation_speed = 7.42       # rad/s 底盘自转最大转速
+rotation_speed = 3.7699     # rad/s 底盘自转最大转速 = 0.6 转/秒（0.6 × 2π）
 yaw_acceleration = 20.0     # rad/s² 底盘yaw角加速度，控制转向响应快慢
 tilt_rotation_speed = 3.0   # rad/s 底盘roll/pitch俯仰摆动速度
-gimbal_rotation_speed = 4.0 # rad/s 云台最大旋转速度/相当于40°/秒，单位弧度/秒
+gimbal_rotation_speed = 10.5 # rad/s 手控云台最大角速度 ≈602°/秒（当前值由你手动设定）；只影响手动/遥控云台，自瞄 PID 用下面各自的 max_rate
+gimbal_manual_smooth_tau = 0.10 # s 手控云台角速度平滑时间常数：越大越绵、越小越跟手；设 0 关闭平滑（退回"按下即满速"）
 gimbal_pitch_limit = 0.785  # rad 云台俯仰角限位，0.785rad≈45°
-max_speed = 6.0             # m/s 底盘最大直线速度
+# 自瞄云台直控开关：
+# false = PID 闭环平滑追踪（默认，接近真实电机）
+# true  = 视觉端目标直接设定云台姿态，跳过 PID/速率限制，调试“先打准”时打开
+gimbal_direct_control = false
+max_speed = 1.5             # m/s 底盘最大直线速度
 linear_acceleration = 6.0  # m/s² 底盘线加速度
 acceleration_exponent = 2.5 # 非线性加速度曲线指数，起步加速柔和，高速增长放缓
 # 云台闭环跟踪：接收Talos/ROS2瞄准指令，yaw、pitch两套独立PID
 
 [vehicle.gimbal_pid.yaw]
-kp = 50.0           # 云台yaw比例系数，大则响应快，过大会震荡
-ki = 0.0            # 积分项，0关闭积分，避免积分饱和
-kd = 0.1            # 微分项，抑制震荡
+kp = 35.0           # 云台yaw比例系数。25→35：跟随误差 ≈ ω/kp，拐点残差随之下压约 30%
+ki = 0.0            # 积分项（0=关闭）。曾试 6.0 消除匀速静差，但配合 integral_limit=0.5
+                    # 会积累出最多 3 rad/s 的附加输出，实测引入慢振荡、命中率下降 → 已回滚
+kd = 0.40           # 微分项，抑制震荡。随 kp 同步上调，维持阻尼比 (kd/2√kp) 不下降
 integral_limit = 0.5# rad*s 积分限幅，防积分饱和anti-windup
-max_rate = 100.0    # rad/s 输出角速度限幅，防止云台转速超限
+# max_rate 是**外环指令**上限；实际能跑多快由下面 [gimbal_dynamics] 的扭矩/惯量决定。
+max_rate = 13.0      # rad/s 输出角速度限幅
+# 角加速度前馈的时间常数（秒）：ω_ff += α_ff × accel_lead_s。
+# 【实测结论】它对**稳态跟随误差**几乎没有贡献：α×τ 补的是"前馈速度滞后"，
+# 折算成位置只有 τ·α/kp ≈ 0.05°。它的价值在掉头/急停的加速度冲击，不在贴合波形。
+# 所以默认保持 0，等有实测基线再说。
+# α 由**视觉端直接下发**（`_pad[9..11]` i16 定点，rad/s²，bit1 有效标志），不是仿真端差分。
+# 0 = 不启用（默认，行为与之前完全一致）。建议从 0.02 起试；纯运动学模型下它等价于提前量，
+# 过大会超前过冲。这个值与真机电控里"加速度项折算成速度前馈"的系数是同一个物理量。
+accel_lead_s = 0.0
+# 设定值滞后补偿比例（无量纲，0.0~1.0）：set = 低通值 + (参考值 − 低通值) × 该值。
+#   0.0 = 不补偿（纯低通，最平滑、滞后最大）
+#   0.75 = 补掉 3/4 的滞后，留 1/4 做平滑  ← 当前
+#   1.0 = 完全抵消低通（set 等于参考值，零滞后但也零平滑）
+# 与旧版（ω×τ 的倍率）语义不同，旧值是 1.2，现在被钳到 1.0 以内。
+# 调法：摆动中段看 err_lpf，还落后就加，出现高频抖就减。
+setpoint_lead_gain = 0.75
 
 [vehicle.gimbal_pid.pitch]
-kp = 50.0           # 云台pitch比例系数
-ki = 0.0            # 积分系数
-kd = 0.1            # 微分系数
-integral_limit = 0.5# 积分限幅
-max_rate = 100.0    # pitch方向角速度限幅
+kp = 12.0           # 云台pitch比例系数
+ki = 0.0            # 积分项（0=关闭）。同上，已回滚
+kd = 0.30           # 微分项，抑制震荡
+integral_limit = 0.5# rad*s 积分限幅，防积分饱和anti-windup
+max_rate = 6.0      # rad/s pitch方向角速度限幅
+# 角加速度前馈时间常数（秒）。协议目前只提供 yaw 的 α（`_pad` 只剩 2 字节），
+# 本项先预留：视觉端填了 pitch α（需扩协议）才生效，现在恒为 0。
+accel_lead_s = 0.0
+# 同 yaw。pitch 目标变化慢、滞后本来就小，取低一档（保留更多平滑）。
+setpoint_lead_gain = 0.60
+
+# ============================================================================
+# 云台电机动力学：填真机电机参数，缩小 sim-to-real 差距
+# 原模型是"PID 输出角速度 → 直接积分"，等价于电机扭矩无穷大、可瞬间到达任意转速。
+# 开启后改为：角速度指令 → 速度环扭矩 → 转速-转矩包络饱和 → 电流环滞后 →
+#             减摩擦/重力 → α=(T−T_load)/J → 积分。
+# 想退回旧的"运动学限幅"行为：把对应轴的 enabled 设成 false 即可（A/B 对比用）。
+# 标【待实测】的是官方手册不提供、当前按典型结构估算的项——实测后直接改数字。
+# ============================================================================
+
+# ---- yaw 轴：DJI GM6020 直驱云台电机（官方手册值）----
+[vehicle.gimbal_dynamics.yaw]
+enabled = false            # 关闭 = 走原来的"PID 输出角速度直接积分"（需要时改 true 开启动力学）
+inertia = 0.025            # kg·m²【待实测】需带动整个 pitch 组件+相机+枪管（约 2~3kg / 回转半径 ~0.1m）
+peak_torque = 2.2          # N·m【待实测】手册只给连续 1.2，按 CAN 电流上限约 3A × 741mN·m/A 推算
+no_load_speed = 33.51      # rad/s 手册：320 rpm 空载转速
+torque_gradient = 16.34    # (rad/s)/(N·m) 手册：156 rpm/(N·m)；校验 → 1.2N·m 时剩 132rpm，与手册一致
+velocity_kp = 4.0          # N·m/(rad/s) 速度环增益，使瓶颈落在扭矩饱和而非速度环（稳定条件 kp·dt/J < 2）
+motor_lag = 0.015          # s 电流环+CAN 周期的一阶滞后
+viscous_friction = 0.02    # N·m·s/rad【待实测】粘性摩擦
+coulomb_friction = 0.05    # N·m【待实测】库仑摩擦
+backlash = 0.0             # rad 直驱，无齿轮回差
+gravity_bias = 0.0         # N·m 水平回转轴，无重力不平衡
+feedforward_gravity = false# GM6020 未开放力矩前馈通道（且 gravity_bias=0，无影响）
+
+# ---- pitch 轴：达妙 DM4310（10:1 行星减速 + MIT 模式，官方手册值）----
+[vehicle.gimbal_dynamics.pitch]
+enabled = false            # 同上，关闭 = 回到原来的运动学行为
+inertia = 0.006            # kg·m²【待实测】pitch 组件约 1.5kg/0.06m ≈ 0.0054 + 转子惯量经 10:1 反射(×100) ≈ 0.002
+peak_torque = 7.0          # N·m 手册：峰值 7（连续额定 3）
+no_load_speed = 20.94      # rad/s 手册：200 rpm 空载最大转速
+torque_gradient = 2.79     # (rad/s)/(N·m) 由 (200−120)rpm ÷ 3N·m 推得；校验 → 3N·m 时剩 120rpm，与手册一致
+velocity_kp = 1.2          # N·m/(rad/s) 同上，稳定条件 kp·dt/J < 2
+motor_lag = 0.010          # s MIT 模式 CAN@1Mbps + FOC 响应
+viscous_friction = 0.05    # N·m·s/rad【待实测】
+coulomb_friction = 0.15    # N·m【待实测】行星减速箱摩擦明显大于直驱
+backlash = 0.005           # rad【待实测】约 0.29°，行星减速箱典型 0.1°~0.5°；3.2m 处即约 1.7cm 弹着偏移
+gravity_bias = 0.0         # N·m【待实测·未标定，暂置 0】= pitch 部件质量(kg) × 9.8 × 重心到轴的偏心距(m)
+                           # 正负号看重心在轴的哪一侧（重心偏前、重力让它低头 → 填正值）
+feedforward_gravity = true # DM4310 的 MIT 指令有 t_ff 通道，把重力偏置直接前馈掉
 
 [mecanum]
 wheel_radius_m = 0.076       # 麦轮半径，单位米
@@ -77,23 +124,22 @@ half_wheelbase_m = 0.18      # 前后轮距的一半
 half_trackwidth_m = 0.15     # 左右轮距的一半
 
 [projectile]
-lifetime = 5.0           # 弹丸存活最大时间，超过自动销毁
+lifetime = 4.0           # 弹丸存活最大时间，超过自动销毁
 speed = 25.0             # 弹丸初速度 m/s
-cooldown = 0.05          # 发射冷却时间，50ms
+cooldown = 0.05          # 发射冷却时间，50ms = 20Hz
+launch_delay = 0.01     # 开火到出膛延迟，出膛时读取当前枪口位姿
 diameter = 0.017         # 弹丸直径 17mm，RoboMaster17mm弹丸
 mass = 0.0032            # 弹丸质量 3.2g
 friction = 1.1           # 碰撞摩擦系数
 linear_damping = 0.0     # 线性阻尼，置0使用下面空气动力学模型
-uav_vel = 5.0            # 无人机目标速度参数
-uav_size = 0.5           # 无人机目标尺寸
 [projectile.aerodynamics]
-enabled = false          # 弹丸空气动力学开关，关闭：不计算弹道空气阻力，匀速直线；开启才会做弹道下坠
+enabled = true         # 开启空气阻力：与 Talos daedalus_vision 的 Ideal 弹道保持一致，避免双向弹道模型不一致导致系统性打偏
 air_density = 1.225      # kg/m³ 海平面空气密度
 drag_coefficient = 0.22516 # 球体风阻系数Cd
 wind = [0.0, 0.0, 0.0]   # 世界坐标系下风速 [x,y,z] m/s
 
 [camera]
 fov = 45.0                  # 自由相机视场角，单位度
-free_move_speed = 8.0       # 自由相机移动速度 m/s
+free_move_speed = 5.0       # 自由相机移动速度 m/s
 follow_offset = [0.0, 3.0, 2.0] # 跟随战车相机偏移 [x,y,z]
 mouse_sensitivity = 0.003   # 鼠标视角旋转灵敏度

@@ -1,6 +1,5 @@
 //! 能量机关对外入口（prelude）：重导出各子模块的公共类型，并把三个插件打包成一个
 //! `PowerRunePlugins`。上层 `robomaster/prelude.rs` 再把它汇总进主程序的 `add_plugins`。
-//!
 //! 为什么要有 prelude：调用方（如 scene.rs、main.rs）只需 `use ...::prelude::*` 就能一次
 //! 拿到需要的全部类型与插件，无需关心它们分别定义在哪个子文件里。
 

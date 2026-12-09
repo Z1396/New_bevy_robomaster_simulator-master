@@ -1,5 +1,4 @@
 //! 物理相关组件与资源：碰撞分层、投掷物（子弹/飞镖）设置、各类场景标记。
-//!
 //! 碰撞分层是本文件的核心：`GameLayer` 决定"谁能撞到谁"，
 //! 而"子弹只打敌方装甲、不撞自家车"这条游戏规则完全由层的组合表达出来。
 
@@ -111,24 +110,11 @@ pub struct ProjectileCooldown(pub Timer);
 #[derive(Resource)]
 pub struct ProjectileSetting(pub Handle<Mesh>, pub Handle<StandardMaterial>);
 
-/// 飞镖世界的资产句柄（飞镖是独立 glTF 世界，运行时 spawn）。
-#[derive(Resource)]
-pub struct DartSetting(pub Handle<WorldAsset>);
-
 /// 地面根节点标记（scene.rs 生成地面时挂上）。
 #[derive(Component)]
 pub struct GroundRoot;
 
-/// 飞镖发射位标记（对应 glTF 节点 `DART_LAUNCH_DIRECTION`）。
-#[derive(Component)]
-pub struct DartLaunch;
-
-/// 飞镖实体标记（区别于普通子弹）。
-#[derive(Component)]
-pub struct DartProjectile;
-
 /// 一次性碰撞构造指令的载体：名称 → (构造器, 碰撞层, 可见性, 可选刚体)。
-///
 /// `Deref`/`DerefMut` 到内部 `HashMap`，所以可直接 `map.get(name)`；
 /// 由 scene.rs 在加载流程里传入 setup_collision，用完即弃（不作为组件留存）。
 #[derive(Component, Deref, DerefMut)]

@@ -1,11 +1,8 @@
 //! 前哨站组装：场景里带 `OutpostRoot` 标记的实体，被扫描后升级成可旋转的前哨站。
-//!
 //! 游戏语言：关卡模型里预置一个标记（`OutpostRoot`，携带阵营），本文件把它变成正式前哨站：
 //! 挂上装甲待扫描标记、按阵营决定旋转方向、找到内部名为 *ROTATE* 的部件挂上旋转器。
-//!
 //! 协作者：`update::Outpost/OutpostRotator`、`rotation::RotationDirection`，
 //! 以及 `armor` 子系统的 `ScanArmor`（前哨站装甲复用同一套装甲组装流程）。
-//!
 //! 新手阅读顺序：OutpostRoot → OutpostParam（SystemParam）→ setup_outpost → 插件。
 
 use crate::robomaster::outpost::rotation::RotationDirection;
@@ -41,9 +38,10 @@ struct OutpostParam<'w, 's> {
 
 /// 组装系统：`Added<OutpostRoot>` 保证只在标记新插入时组装一次（变更检测，详见 armor/construct.rs）。
 fn setup_outpost(
-    query: Query<(Entity, &OutpostRoot), Added<OutpostRoot>>,
-    mut param: OutpostParam,
+    query: Query<(Entity, &OutpostRoot), Added<OutpostRoot>>,  // 只查询新插入的outpost_root实体
+    mut param: OutpostParam,// 系统参数工具箱
 ) {
+    // 遍历所有新插入的outpost_root实体
     for (root, outpost_root) in query {
         let team = outpost_root.team;
         // 给根实体挂"前哨站组件 + 装甲待扫描标记"。

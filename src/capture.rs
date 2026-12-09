@@ -1,27 +1,20 @@
 //! 离屏捕获管线的公共入口模块（talos / ros2 两套功能共用）。
-//!
 //! 职责分工：
 //! - 本文件：定义"捕获源相机"与"离屏相机"的公共类型、启动系统与相机内参计算；
 //! - `driver`：GPU 异步快照核心——把离屏纹理读回 CPU 再分发给订阅者；
-//! - `depth`：只输出深度图的离屏相机；
-//! - `view_copy`：把离屏纹理拷贝（blit）到屏幕预览图。
-//!
+//! - `driver`：GPU 异步快照核心——把离屏纹理读回 CPU 再分发给订阅者。
 //! 数据流（新手先抓这条主线）：setup.rs 的主相机挂上 `CaptureSource` 标记 →
 //! `sync_capture_camera` 每帧把主相机变换抄给离屏 `CaptureCamera` →
 //! 离屏相机渲染进 `ImageHandle` 指向的纹理 → driver 把纹理异步读回并交给 Snapshots。
 
-// 声明子模块；`pub` 让 talos/ros2 能通过 `crate::capture::driver::...` 访问其内部类型。
-pub mod depth;
+// 声明子模块；`pub` 让 talos 能通过 `crate::capture::driver::...` 访问其内部类型。
 pub mod driver;
-pub mod view_copy;
 
 use bevy::camera::RenderTarget; // 相机渲染目标：窗口 or 内存纹理
 use bevy::core_pipeline::prepass::DepthPrepass; // 预写深度缓冲，深度相关处理需要
 use bevy::core_pipeline::tonemapping::Tonemapping; // 色调映射开关
-use bevy::prelude::*;// 引入 Bevy 标准组件、系统、资源等
+use bevy::prelude::*;
 
-use crate::config::SimulationConfig;// 引入模拟配置
-use bevy_metalfx::{MetalFxTemporalUpscaling, UpscaleFactor};// 引入金属特效插件
 
 // 把 driver 里的 CaptureBundle 提到本模块顶层，外部可直接写 `crate::capture::CaptureBundle`。
 pub use driver::CaptureBundle;
@@ -67,18 +60,9 @@ pub fn setup_capture_camera(world: &mut World) {
     // render_target_handle不是 C/C++ 那种裸指针，是 Bevy 的资源句柄 (Handle)，本质是一个带 ID 的 “引用标记”，不是内存地址指针。
     let render_target_handle = world.resource::<ImageHandle>().0.clone();
     let fov = world.resource::<CameraFov>().0;
-    // MetalFX 是 macOS 专有的时空上采样；仅当编译目标为 macOS 且配置开启时才启用。
-    // `.filter(...)` 条件不满足时返回 None，后面按需把组件插入相机。
-    let metalfx = world
-        .get_resource::<SimulationConfig>()
-        .filter(|config| cfg!(target_os = "macos") && config.render.metalfx_temporal)
-        .map(|config| MetalFxTemporalUpscaling {
-            factor: UpscaleFactor::clamped(config.render.metalfx_scale),
-            frame_generation: config.render.metalfx_frame_generation,
-        });
 
     // 创建离屏捕获相机实体。
-    let mut capture_camera = world.spawn((
+    world.spawn((
         Camera3d::default(),// 3D 相机组件
         Tonemapping::None, // 关闭色调映射：输出原始颜色给视觉算法，避免被"美化"
         // .into() 把 Handle<Image> 转换成 RenderTarget::Image 变体要求的 ImageRenderTarget。
@@ -101,12 +85,6 @@ pub fn setup_capture_camera(world: &mut World) {
         DepthPrepass,  // 添加深度预渲染通道
         CaptureCamera, // 标记：本相机用于捕获
     ));
-    // 如果启用了 MetalFX，把组件插入相机。
-    // 这里按条件插入：非 macOS 平台上 cfg! 恒为 false，不会走到插入分支。
-    // 这样可以保持代码的可移植性，只在需要时才插入 MetalFX 相关组件。
-    if let Some(metalfx) = metalfx {
-        capture_camera.insert(metalfx);
-    }
 }
 
 // 预览相机（2D）：把捕获纹理当作一张全屏图片显示出来。
@@ -222,6 +200,6 @@ pub fn compute_camera_intrinsics(width: u32, height: u32, fov_y: f32) -> CameraI
 }
 
 // 捕获图像默认分辨率（单位：像素）。1440×1080（4:3）是 Talos 契约里的期望尺寸
-//（见 talos/capture.rs 对 IMAGE_WIDTH/IMAGE_HEIGHT 的校验）。
+//（bridge 会校验该尺寸，改小会被直接丢弃）。
 pub const IMAGE_WIDTH: u32 = 1440;
 pub const IMAGE_HEIGHT: u32 = 1080;

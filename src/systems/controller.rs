@@ -1,11 +1,9 @@
 //! 输入采样与控制器状态：把键盘/手柄的原始按键，翻译成本项目统一的 `ControllerInput`
 //!（归一化到 -1..1 的轴向量 + 各类"刚按下"布尔），存进全局资源 `ControllerState`。
-//!
 //! 分工：
 //! - `clear_controller_input` 每帧先跑，清空上一帧输入（避免按键状态残留）；
 //! - `sample_*` 采样键盘/手柄，写进 `ControllerState`；
 //! - 其余系统（input.rs / debug.rs）只读 `ControllerState` 进行实际操控。
-//!
 //! 两套输入并存：`controlled`（本机）与 `remote`（遥控被选中的 AI 车）。
 
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
@@ -35,7 +33,7 @@ impl ControllerHelp {
     const fn keyboard() -> Self {
         Self {
             source: "keyboard",
-            manual: "F3 Camera | WASD Move | Arrows Aim | Space Shoot | G Dart | Q Gyro | U Remote Gyro | F5 AutoAim | Tab Slapper",
+            manual: "F3 Camera | WASD Move | Arrows Aim | Space Shoot | Q Gyro | U Remote Gyro | F5 AutoAim | Tab Slapper",
             auto_aim: "F5 AutoAim Off | WASD Move | Q Gyro | U Remote Gyro | external fire_advice shoots | Tab Slapper",
         }
     }
@@ -44,7 +42,7 @@ impl ControllerHelp {
     const fn xbox() -> Self {
         Self {
             source: "xbox",
-            manual: "View Camera | LS Move | L3 Boost | DPad Slapper Move | RS Aim | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | RB Shoot | X Dart | hold RT AutoAim",
+            manual: "View Camera | LS Move | L3 Boost | DPad Slapper Move | RS Aim | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | RB Shoot | hold RT AutoAim",
             auto_aim: "release RT AutoAim Off | LS Move | L3 Boost | DPad Slapper Move | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | external fire_advice shoots",
         }
     }
@@ -82,7 +80,6 @@ impl ChassisSpinMode {
         }
     }
 
-    /// 判断是否开启状态
     fn is_on(self) -> bool {
         self == Self::On 
     }
@@ -99,7 +96,6 @@ pub struct ControllerInput {
     pub boost: bool,        // 加速（按住）
     pub precise_gimbal: bool, // 精瞄（降低云台转速）
     pub shoot: bool,        // 开火（按住）
-    pub dart_just_pressed: bool, // 飞镖（本帧刚按下）
     pub switch_slapper_just_pressed: bool, // 切换操控车（本帧刚按下）
     pub switch_camera_just_pressed: bool,  // 切换相机（本帧刚按下）
     pub auto_aim: bool,     // 自瞄订阅（本设备请求开启）
@@ -118,7 +114,6 @@ impl Default for ControllerInput {
             boost: false,
             precise_gimbal: false,
             shoot: false,
-            dart_just_pressed: false,
             switch_slapper_just_pressed: false,
             switch_camera_just_pressed: false,
             auto_aim: false,
@@ -326,7 +321,6 @@ pub fn sample_keyboard_controller(
     // 判断是否按下了键
     controlled.boost |= keyboard.pressed(KeyCode::ShiftLeft); // `|=`：键盘或手柄任一为真即为真
     controlled.shoot |= keyboard.pressed(KeyCode::Space);       // 空格键射击
-    controlled.dart_just_pressed |= keyboard.just_pressed(KeyCode::KeyG); // G键飞镖
     controlled.switch_slapper_just_pressed |= keyboard.just_pressed(KeyCode::Tab);  // Tab键切换操控车（哪台 AI 车被选中）
     controlled.switch_camera_just_pressed |= keyboard.just_pressed(KeyCode::F3); // F3键切换相机
 
@@ -432,7 +426,6 @@ pub fn sample_gamepad_controller(
     controlled.auto_aim |=
         gamepad.get(GamepadButton::RightTrigger2).unwrap_or(0.0) > GAMEPAD_TRIGGER_THRESHOLD;
     controlled.shoot |= gamepad.pressed(GamepadButton::RightTrigger);
-    controlled.dart_just_pressed |= gamepad.just_pressed(GamepadButton::West);
     controlled.switch_slapper_just_pressed |= gamepad.just_pressed(GamepadButton::Start);
     controlled.switch_camera_just_pressed |= gamepad.just_pressed(GamepadButton::Select);
 
@@ -467,11 +460,6 @@ pub fn update_auto_aim_subscription(
 /// 返回 `bool` 的系统即"条件系统"，Bevy 会据此决定是否运行目标系统。
 pub fn controller_shoot_pressed(controller: Res<ControllerState>) -> bool {
     controller.controlled.shoot
-}
-
-/// 运行条件函数：本机飞镖键是否刚按下（供 `dart_launch` 使用）。
-pub fn controller_dart_just_pressed(controller: Res<ControllerState>) -> bool {
-    controller.controlled.dart_just_pressed
 }
 
 /// 面向"当前活跃手柄"的震动请求（若没有手柄就什么都不做）。
@@ -571,7 +559,6 @@ fn keyboard_controller_active(keyboard: &ButtonInput<KeyCode>) -> bool {
         KeyCode::KeyF,  // F键
         KeyCode::KeyV,  // V键
     ];
-    //  EDGE_KEYS: [G, Tab, F3, F5, Q, U]
     // 这些键在游戏过程中会触发一些特殊操作，如切换帮助文本、切换手感方案等。
     const EDGE_KEYS: [KeyCode; 6] = [
         KeyCode::KeyG,

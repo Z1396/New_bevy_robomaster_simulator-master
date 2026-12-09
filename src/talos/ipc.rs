@@ -1,15 +1,12 @@
 //! 运行时 IPC 通道选择：网络转发（默认，对接 Linux 侧 talos_ipc_bridge）或共享内存。
-//!
 //! 【修改】新增文件（提交 9a85cc8）。原先 plugin.rs 只会创建共享内存
 //! ShmPublisher/ShmSubscriber（仅限同机）；仿真迁到 Windows、视觉程序在局域网
 //! NUC 上后，需要网络通道，但同机 Linux 调试仍要旧方式，因此用环境变量在
 //! 运行时二选一，两侧代码都保留。
-//!
 //! 环境变量：
 //! - `TALOS_IPC=net|shm`（默认 `net`）：`net` 走网络转发，`shm` 走原有 memmap 共享内存
 //!   （同机 Linux 场景仍可用旧方式）。
 //! - `TALOS_IPC_REMOTE`：网络模式对端 NUC 的 IP（默认 `192.168.2.200`）。
-//!
 //! 【教学】为什么用 enum 而不是 trait 对象？
 //! 本文件是"用 enum 模拟接口/trait 对象"的典型写法：`TalosIpcPublisher` 有两种
 //! 具体实现（`ShmPublisher` / `NetIpcPublisher`），它们由不同文件实现、方法名相同，
@@ -23,6 +20,8 @@
 use bevy::prelude::*;
 use std::net::IpAddr; // IP 地址类型（v4/v6 通用）
 use std::sync::{Arc, Mutex}; // 跨线程共享 + 互斥访问（见下方网络订阅端）
+use std::sync::atomic::AtomicBool; // 连接状态标志（断线时跳过 GPU 抓图）
+use std::time::Instant; // 性能埋点：流水线起点时刻
 use talos_ipc::net_ipc::NetIpcPublisher; // 网络发布端
 use talos_ipc::*; // 共享内存发布/订阅端、各消息结构体（ShmPublisher 等）
 
@@ -39,7 +38,6 @@ enum IpcMode {
 
 /// 读环境变量 `TALOS_IPC` 决定运行时通道；只有恰好为 "shm" 才走共享内存，其余（含未设置）一律网络。
 // 就是说如果想改变默认的网络转发通道，只需要在环境变量中设置 "TALOS_IPC=shm" 即可。在终端中设置：
-// export TALOS_IPC=shm
 fn ipc_mode() -> IpcMode {
     // 三步串成一条链：`var` 读环境变量（Result，未设置时为 Err）→
     // std::env::var("TALOS_IPC")表示读取环境变量 TALOS_IPC的值
@@ -188,7 +186,19 @@ impl TalosIpcPublisher {
         }
     }
 
-    /// 图像发布：`data` 为 1440x1080 RGB 原始帧。
+    /// 返回"当前是否还需要抓图发流"的存活标志句柄：
+    /// - 网络模式：对端 TCP 连上为真、断开为假（后台线程实时更新）；
+    /// - 共享内存模式：本地直连，恒为真。
+    /// 上层 `TalosSnapshotCreator::captured` 据此在断线时返回 `None`，跳过 GPU 拷图与读回。
+    pub fn image_stream_connected_handle(&self) -> Arc<AtomicBool> {
+        match self {
+            Self::Shm(_) => Arc::new(AtomicBool::new(true)),
+            Self::Net(p) => p.image_stream_connected_handle(),
+        }
+    }
+
+    /// 图像发布：`data` 为 1440x1080 **BGR** 原始帧（OpenCV 原生顺序，整条链路统一）。
+    /// `capture_ms` / `pipeline_start` 为性能埋点（采集耗时与流水线起点），仅供日志使用。
     /// `before_commit` 在图像提交前后调用（共享内存模式保持原有同步握手语义）。
     /// 返回 `bool`：共享内存模式下为"本帧是否成功提交"，网络模式恒为 `true`。
     /// `F: FnOnce(&mut Self)` 是泛型闭包参数——调用方传进来的回调只允许被调用一次，
@@ -198,6 +208,8 @@ impl TalosIpcPublisher {
         data: &[u8],
         seq: u64,
         timestamp_ns: u64,
+        capture_ms: f32,
+        pipeline_start: Instant,
         before_commit: F,
     ) -> bool
     where
@@ -215,7 +227,7 @@ impl TalosIpcPublisher {
             }
             Self::Net(publisher) => {
                 // 网络模式只保留最新一帧，允许跳帧，无需同步握手
-                publisher.publish_image_raw(data, seq, timestamp_ns);
+                publisher.publish_image_raw(data, seq, timestamp_ns, capture_ms, pipeline_start);
                 before_commit(self);
                 true
             }

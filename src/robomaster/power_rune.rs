@@ -1,13 +1,10 @@
 //! 能量机关（Power Rune）模块：RoboMaster 场地中央的打靶机关。
-//!
 //! 玩法概述：机关分为多个"面"（FACE），每个面有 5 个靶位（TARGET）。子弹命中靶位时，
 //! 状态机（state.rs）判定这次命中是"打中正确目标"还是"打错了"；正确命中会点亮靶位，
 //! 把一面上的靶位按规则全部点亮即"激活"机关。大机关还需要在副靶的时间窗内补刀。
-//!
 //! 谁在用本模块：scene.rs 加载 POWER.glb 之后调用本模块的 `setup_power_rune`
 //! （construct.rs）完成装配；prelude.rs 把三个插件打包成 `PowerRunePlugins`，
 //! 再由 robomaster/prelude.rs 汇总进主程序（见 src/main.rs 的 add_plugins）。
-//!
 //! 新手阅读顺序（先看"入口"再看"规则"，最后看"表现"）：
 //! 1. common.rs   —— 共享枚举：小/大机关、命中结果、状态转移；
 //! 2. consts.rs   —— 各阶段计时常量（单位全是秒）与旋转基准角速度；

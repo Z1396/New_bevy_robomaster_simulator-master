@@ -1,16 +1,13 @@
 //! 装甲组装的"装配车间"：扫描场景树里的 *ARMOR_ROOT* 节点，提取网格顶点，
 //! 生成 Armor / ArmorParts / LightStrip / VertexData 等组件实体。
-//!
 //! 游戏语言：关卡/战车模型里事先摆好了若干节点（名字如 ARMOR、MARKER、VERTEX_L、
 //! 灯条、贴纸等），但它们在 ECS 里只是普通 Transform+Mesh。本模块负责识别这些节点、
 //! 读出它们的网格数据、挂上游戏组件，从而"把美术模型变成可命中、可识别、可计分的装甲"。
-//!
 //! 协作者：
 //! - `marker.rs` 提供 `extract_markers`（4 点标记提取）；
 //! - `util/entity_query.rs` 提供 `query!` 宏与 `HierarchyQuery`（按名字在层级里下钻查找）；
 //! - `collision.rs` 用这里生成的 `Armor` 组件做命中判定；
 //! - 触发源：外部（如战车/前哨站构造）给模型根插入 `ScanArmor` 组件。
-//!
 //! 新手阅读顺序：ScanArmor（触发标记）→ ArmorConstructor（系统参数工具箱）
 //! → process_armor_root（核心组装）→ extract_vertices/extract_triangle_vertices（顶点提取）
 //! → insert/sync_armor_stickers（两个系统）→ 插件注册。
@@ -298,41 +295,33 @@ impl ArmorConstructor<'_, '_> {
             // 表达式末尾的 `?` 是对 query! 返回的 Option 做提前返回：找不到就放弃这块装甲。
             // query!表示在 root_query 这个迭代器里找名字以 "ARMOR" 结尾的那个实体。
             let armor_entity = query!(root_query, .."ARMOR")?;
-            // 若原实体带碰撞层就沿用，否则用默认层；`.copied()` 把 &T 复制成 T，`.unwrap_or_default()` 兜底。
-            let collision_layers = self
-                .collision_layers// - `collision_layers`：默认的碰撞层，用于没有指定碰撞层的实体。
-                .get(armor_entity)// - `get`：根据实体 ID 查找碰撞层。
-                .copied()// - `copied`：把 &T 复制成 T，用于后续操作。
-                .unwrap_or_default();// - `unwrap_or_default`：若查找失败则返回默认值。
-            // 给 ARMOR 实体挂"按层级自动生成三角网格碰撞体"的构造器，并沿用装甲所在碰撞层。
-            self.commands.entity(armor_entity).insert(
-                // - `ColliderConstructorHierarchy`：按层级自动生成三角网格碰撞体的构造器。
-                ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMeshWithConfig(
-                    TrimeshFlags::MERGE_DUPLICATE_VERTICES, // 合并重复顶点，缩减碰撞网格规模
-                ))
-                .with_default_layers(collision_layers)// - `with_default_layers`：设置默认碰撞层。
-            );
-        }
-        {
-            // 先把工具字段复制成局部只读引用（否则同时借用 self 与其字段会和 self.commands 冲突）。
-            let children = self.children;
-
-            let name = self.name;
-            // `iter_descendants(root)`：深度优先遍历 root 的所有后代；
-            // `filter_map`：只有能查到名字的后代才保留，产出 (名字, 实体) 对。
-            children
-                .iter_descendants(root)
-                .filter_map(|v| name.get(v).ok().map(|name| (name, v)))
-                .for_each(|(elem_name, armor_elem)| {
-                    // 逐个后代挂 Armor 组件（这样任意子节点被撞都能回溯到装甲身份）。
-                    self.commands.entity(armor_elem).insert(Armor {
-                        name: elem_name.to_string(), // `to_string()`：把借用名复制成拥有所有权的 String
-                        team: armor_data.team,
-                        spec: armor_data.spec,
-                        label: armor_data.spec.label(),
-                    });
-                });
-        }
+        // 若原实体带碰撞层就沿用，否则用默认层；`.copied()` 把 &T 复制成 T，`.unwrap_or_default()` 兜底。
+        let collision_layers = self
+            .collision_layers// - `collision_layers`：默认的碰撞层，用于没有指定碰撞层的实体。
+            .get(armor_entity)// - `get`：根据实体 ID 查找碰撞层。
+            .copied()// - `copied`：把 &T 复制成 T，用于后续操作。
+            .unwrap_or_default();// - `unwrap_or_default()`：若查找失败则返回默认值。
+        // 给 ARMOR 实体挂"按层级自动生成三角网格碰撞体"的构造器，并沿用装甲所在碰撞层。
+        self.commands.entity(armor_entity).insert((
+            // - `ColliderConstructorHierarchy`：按层级自动生成三角网格碰撞体的构造器。
+            ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMeshWithConfig(
+                TrimeshFlags::MERGE_DUPLICATE_VERTICES, // 合并重复顶点，缩减碰撞网格规模
+            ))
+            .with_default_layers(collision_layers), // - `with_default_layers`：设置默认碰撞层。
+            // 【修改】`Armor` 身份**只挂在这块板体上**。
+            // 灯条(`L_L`/`L_R`)、底座(`_BASE`)、贴纸(`_C`)、中心块(`_CENTER`)、标记(`_MARKER`)
+            // 都是板体的**兄弟节点**，不再挂 Armor，打中它们不会回溯成装甲命中。
+            Armor {
+                name: armor_name.clone(),
+                team: armor_data.team,
+                spec: armor_data.spec,
+                label: armor_data.spec.label(),
+            },
+        ));
+    }
+        // 【修改】原本这里给装甲根的**所有后代**逐个挂 `Armor`（"任意子节点被撞都能回溯到
+        // 装甲身份"），已删除——那会让灯条/底座/中心块这些非受击面也算命中。
+        // 命中判定沿父链向上找 `Armor`，现在只有板体挂着，范围因此收敛到板体本身。
         //let _base = query!(root_query, .."BASE")?;
         // （上面这行 BASE 查询被注释掉：基地装甲的组装暂未启用，保留作将来扩展的参考。）
         // 模型里两套灯条并存：`light_roots[0]` 是常规色（L_L/L_R），`light_roots[1]` 是红色（L_*_RED）。
@@ -436,13 +425,10 @@ impl ArmorConstructor<'_, '_> {
             }
         }
 
-        // 给装甲根也挂上 Armor 组件（用传入的 armor_name，供碰撞/统计回溯身份）。
-        self.commands.entity(root).insert(Armor {
-            name: armor_name.clone(),
-            team: armor_data.team,
-            spec: armor_data.spec,
-            label: armor_data.spec.label(),
-        });
+        // 【修改】原本这里还给"装甲根"挂一份 `Armor`（"供碰撞/统计回溯身份"），已删除。
+        // 只要装甲根还挂着 `Armor`，命中判定沿父链向上找时就一定会找到它，
+        // 于是子树里任何部件被撞都判成命中——前面把范围收到板体的改动就白做了。
+        // 装甲根现在只挂 `ArmorRoot` / `ArmorParts` / `ArmorStickerSelection`（见下方 insert）。
 
         let parts = ArmorParts {
             marker,
@@ -566,7 +552,6 @@ fn insert(
 
 /// 贴纸显隐同步：当某装甲根的 `ArmorStickerSelection` 发生变化时，把它名下所有贴纸
 /// 按"是否与选中编号一致"重新设置显隐。
-///
 /// `Changed<ArmorStickerSelection>`：只匹配自本系统上次运行以来该组件被修改过的实体——
 /// 没改过的装甲根直接跳过，省去无谓遍历（与 `Added` 同属变更检测家族）。
 fn sync_armor_stickers(

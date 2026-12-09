@@ -1,10 +1,8 @@
 //! 相机控制与跟随：三种模式（第一人称 Robot / 第三人称 / 自由），以及自由相机操作。
 /// 相机控制系统：三种模式（第一人称 Robot / 第三人称 / 自由），以及自由相机操作。
-///
 /// - `following_controls`：Tab 循环切换三种模式（在 Input 阶段）。
 /// - `update_camera_follow`：按当前模式把主相机摆到目标位置（在 Camera 阶段，晚于游戏逻辑）。
 /// - `freecam_controls`：自由模式下用鼠标 + WASD/NJ 移动相机。
-///
 /// 第一人称模式复用 glTF 的 `CAM_DIRECTION` / `SHOT_DIRECTION` 节点契约（见 setup.rs），
 /// 且与 systems/projectile.rs 的弹道方向使用**同一套旋转合成**，保证"准星指哪打哪"。
 

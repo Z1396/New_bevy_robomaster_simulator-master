@@ -1,5 +1,4 @@
 //! 三个零散的 Bevy 操作小工具（都不是系统，而是被系统调用的普通辅助函数）。
-//!
 //! - `drain_entities_by`：从"名字 → 实体"的映射表里，按条件把匹配项**取出并删除**，返回实体表；
 //! - `insert_all_child`：从某实体出发，沿 `Children` 关系把整棵子树（含自身）都插上同一类组件；
 //! - `set_visibility`：改某个实体的可见性，并把"查不到实体"的错误原样回报给调用方。
@@ -11,6 +10,7 @@ use bevy::{
     camera::visibility::Visibility, // 可见性枚举：Visible / Hidden / Inherited 等
     ecs::{
         bundle::Bundle,        // Bundle：一组可一起挂到实体上的组件
+        change_detection::DetectChangesMut, // 提供 `set_if_neq`（见 set_visibility 的说明）
         entity::Entity,        // Entity：实体的轻量 ID
         hierarchy::Children,   // Children：实体的"子实体列表"组件（父子关系的下行边）
         system::{Commands, Query}, // Commands=延迟命令队列；Query=只读查询
@@ -79,7 +79,10 @@ pub fn set_visibility(
     // `get_mut` 返回 Result；行尾的 `?` 是"错误就提前返回该错误给调用方"的语法糖。
     let mut visibility = visibilities.get_mut(entity)?;
     // `visibility` 是 `Mut<Visibility>`（可变借用包装）；`*` 解引用后整体赋值。
-    *visibility = value;
+    // 【修改】`*visibility = value` → `set_if_neq(value)`：
+    // 直接赋值**即使值没变也会打上 Bevy 的"已变更"标记**，让下游的可见性/渲染系统
+    // 每帧都重复处理这些实体；`set_if_neq` 只在值真的不同时才写，避免无谓的渲染更新。
+    visibility.set_if_neq(value);
     // 一切正常，返回"成功且无数据"的 `Ok(())`。
     Ok(())
 }
